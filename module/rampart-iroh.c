@@ -7,12 +7,20 @@
  * Copyright (C) 2026 Aaron Flin
  */
 
+/* built with -std=c99: glibc needs this for strdup, clock_gettime, usleep */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <poll.h>
+#include <time.h>
+#include <unistd.h>
 #include "rampart.h"
 #include "event2/event.h"
 #include "iroh_libevent.h"
@@ -64,6 +72,7 @@ typedef enum {
     IROH_OP_DOCS_DELETE,
     IROH_OP_DOCS_CREATE_TICKET,
     IROH_OP_DOCS_JOIN,
+    IROH_OP_CLOSE,
 } iroh_op_type;
 
 #define RPIROH struct rp_iroh_ctx_s
@@ -94,6 +103,19 @@ RPIROH {
 
     RPIROH             *parent;
 
+    /* open Blobs/Docs/Gossip list, so endpoint.close() and process exit can flush them */
+    RPIROH             *open_next;
+    RPIROH             *open_prev;
+    pid_t               pid;
+    int                 on_open_list;
+
+    /* endpoint only: the Blobs/Gossip/Docs served by its one router */
+    RPIROH             *protos[3];      /* indexed by IROH_PROTO_* */
+    uint8_t             proto_used;     /* bits of protocols ever created on it */
+    uint8_t             proto_declared; /* bits from the protocols option */
+    uint8_t             proto_state;    /* IROH_PROTOS_* */
+    struct event       *proto_ev;       /* ends the inferred registration window */
+
     RPIROH_ASYNC       **pending_ops;
     uint16_t            npending;
     uint16_t            pending_alloc;
@@ -116,6 +138,24 @@ RPIROH_ASYNC {
 #define RPIROH_FLAG_DATAGRAM_RECV   0x0040
 #define RPIROH_FLAG_WRITING         0x0080
 #define RPIROH_FLAG_FINISH_PENDING  0x0100
+#define RPIROH_FLAG_CLOSING         0x0200
+#define RPIROH_FLAG_PROTO_CREATED   0x0400  /* protocol object created, waiting for the router */
+#define RPIROH_FLAG_PROTOS_DECLARED 0x0800  /* endpoint has a protocols option */
+
+/* protocols that share an endpoint's router */
+#define IROH_PROTO_BLOBS            0
+#define IROH_PROTO_GOSSIP           1
+#define IROH_PROTO_DOCS             2
+
+/* endpoint router state */
+#define IROH_PROTOS_NONE            0   /* no protocol objects yet */
+#define IROH_PROTOS_OPEN            1   /* inferred: still in the callback that created the first one */
+#define IROH_PROTOS_WAITING         2   /* set is final, waiting for them to finish creating */
+#define IROH_PROTOS_BUILT           3   /* router running; no more protocol objects */
+
+/* time allowed for a Blobs/Docs/Gossip close to flush; the blocking wait adds a margin */
+#define IROH_CLOSE_TIMEOUT_MS       10000
+#define IROH_CLOSE_WAIT_MS          (IROH_CLOSE_TIMEOUT_MS + 5000)
 
 /* ======================================================================
  * Globals
@@ -124,6 +164,9 @@ RPIROH_ASYNC {
 static volatile uint32_t iroh_this_id = 0;
 static volatile uint32_t iroh_evcb_id = 0;
 static int rp_iroh_is_init = 0;
+
+static RPIROH *iroh_open_list = NULL;
+static pthread_mutex_t iroh_open_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ======================================================================
  * Forward Declarations
@@ -140,6 +183,7 @@ static void push_new_connection(duk_context *ctx, RPIROH *parent, IrohConnection
 static void push_new_stream(duk_context *ctx, RPIROH *parent, IrohSendStream *send, IrohRecvStream *recv);
 static RPIROH_ASYNC *iroh_start_async(RPIROH *ictx, IrohAsyncHandle *handle, iroh_op_type op, void *aux);
 static void iroh_do_finish(RPIROH *ictx);
+static char *iroh_close_blocking(duk_context *ctx, RPIROH *ictx, int fire_err);
 
 /* ======================================================================
  * GC Protection Helpers
@@ -573,6 +617,319 @@ static RPIROH_ASYNC *iroh_start_async(RPIROH *ictx, IrohAsyncHandle *handle,
     return aop;
 }
 
+/* Cancel and free all pending async ops */
+static void iroh_cancel_pending(RPIROH *ictx)
+{
+    int i;
+    for (i = 0; i < ictx->npending; i++) {
+        RPIROH_ASYNC *aop = ictx->pending_ops[i];
+        if (aop->ev) { event_del(aop->ev); event_free(aop->ev); }
+        if (aop->handle) { iroh_async_cancel(aop->handle); iroh_async_free(aop->handle); }
+        free(aop);
+    }
+    ictx->npending = 0;
+}
+
+/* ======================================================================
+ * Close support for Blobs/Docs/Gossip
+ * Open objects are kept on a list so endpoint.close() and process exit
+ * can flush any that a script did not close.
+ * ====================================================================== */
+
+static void iroh_open_list_add(RPIROH *ictx)
+{
+    pthread_mutex_lock(&iroh_open_lock);
+    ictx->pid = getpid();
+    ictx->open_prev = NULL;
+    ictx->open_next = iroh_open_list;
+    if (iroh_open_list) iroh_open_list->open_prev = ictx;
+    iroh_open_list = ictx;
+    ictx->on_open_list = 1;
+    pthread_mutex_unlock(&iroh_open_lock);
+}
+
+/* caller holds iroh_open_lock */
+static void iroh_open_list_unlink(RPIROH *ictx)
+{
+    if (!ictx->on_open_list) return;
+    if (ictx->open_prev) ictx->open_prev->open_next = ictx->open_next;
+    else iroh_open_list = ictx->open_next;
+    if (ictx->open_next) ictx->open_next->open_prev = ictx->open_prev;
+    ictx->open_next = ictx->open_prev = NULL;
+    ictx->on_open_list = 0;
+}
+
+static void iroh_open_list_remove(RPIROH *ictx)
+{
+    pthread_mutex_lock(&iroh_open_lock);
+    iroh_open_list_unlink(ictx);
+    pthread_mutex_unlock(&iroh_open_lock);
+}
+
+/* Hand the router and stores to a Rust close task, which owns them from here on. */
+static IrohAsyncHandle *iroh_start_close(RPIROH *ictx)
+{
+    IrohAsyncHandle *h = NULL;
+
+    switch (ictx->obj_type) {
+        case IROH_OBJ_BLOBS:
+            h = iroh_blobs_close(ictx->router, ictx->blobs_proto, ictx->blob_store, IROH_CLOSE_TIMEOUT_MS);
+            break;
+        case IROH_OBJ_DOCS:
+            h = iroh_docs_close(ictx->router, ictx->docs, ictx->blob_store, IROH_CLOSE_TIMEOUT_MS);
+            break;
+        case IROH_OBJ_GOSSIP:
+            h = iroh_gossip_close(ictx->router, ictx->gossip, IROH_CLOSE_TIMEOUT_MS);
+            break;
+        default:
+            return NULL;
+    }
+    ictx->router = NULL;
+    ictx->blobs_proto = NULL;
+    ictx->blob_store = NULL;
+    ictx->docs = NULL;
+    ictx->gossip = NULL;
+    return h;
+}
+
+static long iroh_ms_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* Block until h completes or ms elapse (returns IROH_ASYNC_PENDING on timeout). */
+static IrohAsyncState iroh_wait_async(IrohAsyncHandle *h, int ms)
+{
+    long end = iroh_ms_now() + ms;
+    int fd = iroh_async_get_fd(h);
+    IrohAsyncState state;
+
+    while ((state = iroh_async_poll(h)) == IROH_ASYNC_PENDING) {
+        long left = end - iroh_ms_now();
+        if (left <= 0) break;
+        if (fd >= 0) {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            poll(&pfd, 1, (int)left);
+        } else
+            usleep(1000);
+    }
+    return state;
+}
+
+/* Error text for a finished close handle, or NULL on success.  Free with free(). */
+static char *iroh_close_error(IrohAsyncHandle *h, IrohAsyncState state)
+{
+    char *err, *ret;
+
+    if (state == IROH_ASYNC_READY) return NULL;
+    if (state == IROH_ASYNC_PENDING) return strdup("close timed out");
+    err = iroh_async_get_error(h);
+    ret = strdup(err ? err : "close failed");
+    if (err) iroh_string_free(err);
+    return ret;
+}
+
+/* Close the Rust side and wait for it.  No JS is touched. */
+static char *iroh_close_and_wait(RPIROH *ictx)
+{
+    IrohAsyncHandle *h = iroh_start_close(ictx);
+    IrohAsyncState state;
+    char *err;
+
+    if (!h) return strdup("failed to start close");
+    state = iroh_wait_async(h, IROH_CLOSE_WAIT_MS);
+    err = iroh_close_error(h, state);
+    iroh_async_free(h);
+    return err;
+}
+
+/* Process exit: flush every Blobs/Docs/Gossip still open in this process,
+   and wait for closes already started with close(callback). */
+static void iroh_close_all_atexit(void *arg)
+{
+    RPIROH *ictx;
+    pid_t me = getpid();
+    char *err;
+    int i;
+    (void)arg;
+
+    pthread_mutex_lock(&iroh_open_lock);
+    while ((ictx = iroh_open_list)) {
+        iroh_open_list_unlink(ictx);
+        if (ictx->pid != me) continue;
+        err = NULL;
+        if (ictx->flags & RPIROH_FLAG_CLOSING) {
+            for (i = 0; i < ictx->npending; i++) {
+                RPIROH_ASYNC *aop = ictx->pending_ops[i];
+                if (aop->op_type == IROH_OP_CLOSE && aop->handle)
+                    err = iroh_close_error(aop->handle, iroh_wait_async(aop->handle, IROH_CLOSE_WAIT_MS));
+            }
+        } else
+            err = iroh_close_and_wait(ictx);
+        if (err) {
+            fprintf(stderr, "iroh: at exit: %s\n", err);
+            free(err);
+        }
+    }
+    pthread_mutex_unlock(&iroh_open_lock);
+}
+
+/* ======================================================================
+ * Shared router
+ * iroh fixes a router's protocols when it starts, so each endpoint gets one
+ * router serving all its Blobs/Gossip/Docs.  The set is either declared with
+ * new Endpoint({protocols: [...]}) or taken to be the objects created in the
+ * same callback as the first one.  "ready" fires once the router runs.
+ * ====================================================================== */
+
+static const char *iroh_proto_names[3]  = {"blobs", "gossip", "docs"};
+static const char *iroh_proto_cnames[3] = {"Blobs", "Gossip", "Docs"};
+
+static int iroh_proto_kind(RPIROH *ictx)
+{
+    switch (ictx->obj_type) {
+        case IROH_OBJ_BLOBS:  return IROH_PROTO_BLOBS;
+        case IROH_OBJ_GOSSIP: return IROH_PROTO_GOSSIP;
+        case IROH_OBJ_DOCS:   return IROH_PROTO_DOCS;
+        default:              return -1;
+    }
+}
+
+/* Throws unless a new protocol object of this kind may be added to ep. */
+static void iroh_ep_check_proto(duk_context *ctx, RPIROH *ep, int kind)
+{
+    const char *cn = iroh_proto_cnames[kind];
+    uint8_t bit = (uint8_t)(1 << kind);
+
+    if (ep->flags & (RPIROH_FLAG_CLOSED | RPIROH_FLAG_CLOSING))
+        RP_THROW(ctx, "new %s: endpoint is closed", cn);
+
+    if (ep->proto_used & bit)
+        RP_THROW(ctx, "new %s: this endpoint already has (or had) a %s; only one per endpoint", cn, cn);
+
+    if (ep->flags & RPIROH_FLAG_PROTOS_DECLARED) {
+        if (!(ep->proto_declared & bit))
+            RP_THROW(ctx, "new %s: \"%s\" is not in this endpoint's protocols option", cn, iroh_proto_names[kind]);
+    } else if (ep->proto_state >= IROH_PROTOS_WAITING) {
+        RP_THROW(ctx, "new %s: this endpoint's protocols are already set.  Create all of an endpoint's "
+                      "Blobs/Gossip/Docs in the same callback, or list them in new Endpoint({protocols: [...]})", cn);
+    }
+
+    if (kind == IROH_PROTO_DOCS && (ep->proto_used & ((1 << IROH_PROTO_BLOBS) | (1 << IROH_PROTO_GOSSIP))))
+        RP_THROW(ctx, "new Docs: Docs serves its own blobs and gossip and cannot share an endpoint with a Blobs or Gossip");
+    if (kind != IROH_PROTO_DOCS && (ep->proto_used & (1 << IROH_PROTO_DOCS)))
+        RP_THROW(ctx, "new %s: this endpoint has a Docs, which already serves blobs and gossip; use another endpoint", cn);
+}
+
+static void iroh_ep_window_cb(evutil_socket_t fd, short events, void *arg);
+
+static void iroh_ep_add_proto(RPIROH *ep, RPIROH *ictx, int kind)
+{
+    static const struct timeval now = {0, 0};
+
+    ep->protos[kind] = ictx;
+    ep->proto_used |= (uint8_t)(1 << kind);
+    if (!(ep->flags & RPIROH_FLAG_PROTOS_DECLARED) && ep->proto_state == IROH_PROTOS_NONE) {
+        /* runs after the current callback returns */
+        ep->proto_state = IROH_PROTOS_OPEN;
+        ep->proto_ev = evtimer_new(ep->base, iroh_ep_window_cb, ep);
+        evtimer_add(ep->proto_ev, &now);
+    }
+}
+
+/* A protocol object is gone (failed or closed) before or after the router was built. */
+static void iroh_ep_remove_proto(RPIROH *ictx)
+{
+    RPIROH *ep = ictx->parent;
+    int kind = iroh_proto_kind(ictx);
+
+    if (!ep || kind < 0 || ep->protos[kind] != ictx) return;
+    ep->protos[kind] = NULL;
+    /* a declared protocol that will never be created no longer holds up the router */
+    ep->proto_declared &= (uint8_t)~(1 << kind);
+}
+
+/* Build the router once the set is final and every object in it has been created,
+   then fire "ready" on each. */
+static void iroh_ep_maybe_build(RPIROH *ep)
+{
+    RPIROH *b, *g, *d;
+    int k, have = 0;
+
+    if (!ep || ep->proto_state == IROH_PROTOS_BUILT || !ep->endpoint ||
+        (ep->flags & (RPIROH_FLAG_CLOSED | RPIROH_FLAG_CLOSING)))
+        return;
+
+    if (ep->flags & RPIROH_FLAG_PROTOS_DECLARED) {
+        for (k = 0; k < 3; k++)
+            if ((ep->proto_declared & (1 << k)) && !ep->protos[k])
+                return;
+    } else if (ep->proto_state != IROH_PROTOS_WAITING)
+        return;
+
+    for (k = 0; k < 3; k++) {
+        if (!ep->protos[k]) continue;
+        if (!(ep->protos[k]->flags & RPIROH_FLAG_PROTO_CREATED)) return;
+        have++;
+    }
+    if (!have) return;
+
+    b = ep->protos[IROH_PROTO_BLOBS];
+    g = ep->protos[IROH_PROTO_GOSSIP];
+    d = ep->protos[IROH_PROTO_DOCS];
+    ep->proto_state = IROH_PROTOS_BUILT;
+    ep->router = iroh_router_build(ep->endpoint, b ? b->blobs_proto : NULL,
+                                   g ? g->gossip : NULL, d ? d->docs : NULL);
+
+    /* re-read the slots: a "ready" or "error" callback may close another object */
+    for (k = 0; k < 3; k++) {
+        RPIROH *p = ep->protos[k];
+        if (!p || (p->flags & (RPIROH_FLAG_CLOSED | RPIROH_FLAG_CLOSING))) continue;
+        if (ep->router)
+            iroh_fire_event(p, "ready");
+        else {
+            char *err = iroh_last_error();
+            iroh_fire_error(p, err ? err : "failed to start the endpoint's protocol router");
+            if (err) iroh_string_free(err);
+        }
+    }
+}
+
+static void iroh_ep_window_cb(evutil_socket_t fd, short events, void *arg)
+{
+    RPIROH *ep = (RPIROH *)arg;
+    (void)fd; (void)events;
+
+    event_free(ep->proto_ev);
+    ep->proto_ev = NULL;
+    if (ep->proto_state == IROH_PROTOS_OPEN)
+        ep->proto_state = IROH_PROTOS_WAITING;
+    iroh_ep_maybe_build(ep);
+}
+
+/* A protocol object finished creating; "ready" fires once the router runs. */
+static void iroh_proto_created(RPIROH *ictx)
+{
+    ictx->flags |= RPIROH_FLAG_PROTO_CREATED;
+    iroh_ep_maybe_build(ictx->parent);
+}
+
+/* A protocol object failed to create: drop it from the endpoint's set, then report.
+   (The error callback may close ictx, so ictx is not used after it.) */
+static void iroh_proto_failed(RPIROH *ictx, const char *msg)
+{
+    RPIROH *ep = ictx->parent;
+
+    iroh_ep_remove_proto(ictx);
+    iroh_fire_error(ictx, msg);
+    iroh_ep_maybe_build(ep);
+}
+
 /* ======================================================================
  * Cleanup
  * ====================================================================== */
@@ -582,8 +939,7 @@ static RPIROH_ASYNC *iroh_start_async(RPIROH *ictx, IrohAsyncHandle *handle,
 
 static void iroh_cleanup(duk_context *ctx, RPIROH *ictx, int docb)
 {
-    duk_idx_t top;
-    int i;
+    duk_idx_t top, obj_idx;
     char keystr[16];
 
     if (!ictx) return;
@@ -593,31 +949,34 @@ static void iroh_cleanup(duk_context *ctx, RPIROH *ictx, int docb)
     top = duk_get_top(ctx);
     ictx->flags |= RPIROH_FLAG_CLOSED;
 
-    /* Update JS object */
+    /* Update JS object, and keep it on the stack until the "close" event has
+       run: removing its GC protection below may drop its last reference */
     duk_push_heapptr(ctx, ictx->thisptr);
+    obj_idx = duk_get_top_index(ctx);
     duk_push_true(ctx);
-    duk_put_prop_string(ctx, -2, "closed");
+    duk_put_prop_string(ctx, obj_idx, "closed");
     duk_push_pointer(ctx, NULL);
-    duk_put_prop_string(ctx, -2, DUK_HIDDEN_SYMBOL("ictx"));
-    duk_pop(ctx);
+    duk_put_prop_string(ctx, obj_idx, DUK_HIDDEN_SYMBOL("ictx"));
 
-    /* Cancel and free all pending async ops */
-    for (i = 0; i < ictx->npending; i++) {
-        RPIROH_ASYNC *aop = ictx->pending_ops[i];
-        if (aop->ev) { event_del(aop->ev); event_free(aop->ev); }
-        if (aop->handle) { iroh_async_cancel(aop->handle); iroh_async_free(aop->handle); }
-        free(aop);
-    }
+    iroh_open_list_remove(ictx);
+    iroh_cancel_pending(ictx);
     if (ictx->pending_ops) free(ictx->pending_ops);
     ictx->pending_ops = NULL;
-    ictx->npending = 0;
     ictx->pending_alloc = 0;
+    iroh_ep_remove_proto(ictx);
 
     /* Free iroh resources */
     switch (ictx->obj_type) {
-        case IROH_OBJ_ENDPOINT:
+        case IROH_OBJ_ENDPOINT: {
+            int k;
+            if (ictx->proto_ev) { event_free(ictx->proto_ev); ictx->proto_ev = NULL; }
+            if (ictx->router) { iroh_router_free(ictx->router); ictx->router = NULL; }
+            /* protocol objects still finishing an async close outlive the endpoint */
+            for (k = 0; k < 3; k++)
+                if (ictx->protos[k]) { ictx->protos[k]->parent = NULL; ictx->protos[k] = NULL; }
             if (ictx->endpoint) { iroh_endpoint_free(ictx->endpoint); ictx->endpoint = NULL; }
             break;
+        }
         case IROH_OBJ_CONNECTION:
             if (ictx->conn) { iroh_connection_free(ictx->conn); ictx->conn = NULL; }
             break;
@@ -651,7 +1010,7 @@ static void iroh_cleanup(duk_context *ctx, RPIROH *ictx, int docb)
 
     /* Fire close event */
     if (docb) {
-        duk_push_heapptr(ctx, ictx->thisptr);
+        duk_dup(ctx, obj_idx);
         iroh_do_callback(ctx, "close", 0);
     }
 
@@ -1281,21 +1640,20 @@ static void iroh_on_gossip_created(RPIROH_ASYNC *aop, IrohAsyncState state)
     if (state != IROH_ASYNC_READY) {
         err_msg = iroh_async_get_error(aop->handle);
         iroh_free_async_op(aop);
-        iroh_fire_error(ictx, err_msg ? err_msg : "gossip creation failed");
+        iroh_proto_failed(ictx, err_msg ? err_msg : "gossip creation failed");
         if (err_msg) iroh_string_free(err_msg);
         return;
     }
 
-    ictx->gossip = iroh_gossip_from_router_result(aop->handle);
-    ictx->router = iroh_router_from_gossip_result(aop->handle);
+    ictx->gossip = iroh_gossip_create_result(aop->handle);
     iroh_free_async_op(aop);
 
     if (!ictx->gossip) {
-        iroh_fire_error(ictx, "Failed to get gossip result");
+        iroh_proto_failed(ictx, "Failed to get gossip result");
         return;
     }
 
-    iroh_fire_event(ictx, "ready");
+    iroh_proto_created(ictx);
 }
 
 static void iroh_on_gossip_subscribed(RPIROH_ASYNC *aop, IrohAsyncState state)
@@ -1428,22 +1786,22 @@ static void iroh_on_blobs_created(RPIROH_ASYNC *aop, IrohAsyncState state)
     if (state != IROH_ASYNC_READY) {
         err_msg = iroh_async_get_error(aop->handle);
         iroh_free_async_op(aop);
-        iroh_fire_error(ictx, err_msg ? err_msg : "blobs creation failed");
+        iroh_proto_failed(ictx, err_msg ? err_msg : "blobs creation failed");
         if (err_msg) iroh_string_free(err_msg);
         return;
     }
 
+    /* created without a router; the endpoint's shared router serves it */
     ictx->blob_store = iroh_blobs_store_from_router_result(aop->handle);
     ictx->blobs_proto = iroh_blobs_protocol_from_router_result(aop->handle);
-    ictx->router = iroh_router_from_blobs_result(aop->handle);
     iroh_free_async_op(aop);
 
-    if (!ictx->blob_store) {
-        iroh_fire_error(ictx, "Failed to get blobs result");
+    if (!ictx->blob_store || !ictx->blobs_proto) {
+        iroh_proto_failed(ictx, "Failed to get blobs result");
         return;
     }
 
-    iroh_fire_event(ictx, "ready");
+    iroh_proto_created(ictx);
 }
 
 static void iroh_on_blobs_added(RPIROH_ASYNC *aop, IrohAsyncState state)
@@ -1583,22 +1941,22 @@ static void iroh_on_docs_created(RPIROH_ASYNC *aop, IrohAsyncState state)
     if (state != IROH_ASYNC_READY) {
         err_msg = iroh_async_get_error(aop->handle);
         iroh_free_async_op(aop);
-        iroh_fire_error(ictx, err_msg ? err_msg : "docs creation failed");
+        iroh_proto_failed(ictx, err_msg ? err_msg : "docs creation failed");
         if (err_msg) iroh_string_free(err_msg);
         return;
     }
 
+    /* created without a router; the endpoint's shared router serves it */
     ictx->docs = iroh_docs_from_router_result(aop->handle);
     ictx->blob_store = iroh_blobs_store_from_docs_result(aop->handle);
-    ictx->router = iroh_router_from_docs_result(aop->handle);
     iroh_free_async_op(aop);
 
     if (!ictx->docs) {
-        iroh_fire_error(ictx, "Failed to get docs result");
+        iroh_proto_failed(ictx, "Failed to get docs result");
         return;
     }
 
-    iroh_fire_event(ictx, "ready");
+    iroh_proto_created(ictx);
 }
 
 /* Generic one-shot callback handler for docs operations that return a string ID */
@@ -1805,6 +2163,38 @@ static void iroh_on_docs_delete_done(RPIROH_ASYNC *aop, IrohAsyncState state)
     iroh_on_docs_set_done(aop, state);
 }
 
+/* close(callback) finished: fire "close", then callback(undefined) or callback(errorString) */
+static void iroh_on_closed(RPIROH_ASYNC *aop, IrohAsyncState state)
+{
+    RPIROH *ictx = aop->ictx;
+    duk_context *ctx = ictx->ctx;
+    uint32_t cb_id = (uint32_t)(uintptr_t)aop->aux;
+    duk_idx_t top = duk_get_top(ctx);
+    char *err = iroh_close_error(aop->handle, state);
+    int havecb;
+    RPIROH *ep = ictx->parent;
+
+    iroh_free_async_op(aop);
+
+    /* hold the object (and the callback) on the stack while cleanup releases it */
+    duk_push_heapptr(ctx, ictx->thisptr);
+    havecb = iroh_prep_cb(ctx, ictx, cb_id);
+    ictx->flags &= ~RPIROH_FLAG_CLOSING;
+    iroh_cleanup(ctx, ictx, WITH_CALLBACKS);
+    iroh_ep_maybe_build(ep);
+
+    if (havecb) {
+        if (err) duk_push_string(ctx, err);
+        else duk_push_undefined(ctx);
+        if (duk_pcall_method(ctx, 1) != 0) {
+            const char *errmsg = rp_push_error(ctx, -1, NULL, rp_print_error_lines);
+            fprintf(stderr, "Error in close callback:\n%s\n", errmsg);
+        }
+    }
+    if (err) free(err);
+    duk_set_top(ctx, top);
+}
+
 static void iroh_on_docs_ticket_created(RPIROH_ASYNC *aop, IrohAsyncState state)
 {
     RPIROH *ictx = aop->ictx;
@@ -1886,6 +2276,7 @@ static void iroh_dispatch_result(RPIROH_ASYNC *aop, IrohAsyncState state)
         case IROH_OP_DOCS_DELETE:          iroh_on_docs_delete_done(aop, state); break;
         case IROH_OP_DOCS_CREATE_TICKET:   iroh_on_docs_ticket_created(aop, state); break;
         case IROH_OP_DOCS_JOIN:            iroh_on_docs_joined(aop, state); break;
+        case IROH_OP_CLOSE:                iroh_on_closed(aop, state); break;
         default:
             iroh_free_async_op(aop);
             break;
@@ -1918,9 +2309,37 @@ static duk_ret_t duk_rp_iroh_endpoint(duk_context *ctx)
     duk_idx_t this_idx;
     IrohEndpointConfig *config;
     IrohAsyncHandle *h;
+    int declared = -1;
 
     if (!duk_is_constructor_call(ctx))
         return DUK_RET_TYPE_ERROR;
+
+    /* protocols: the Blobs/Gossip/Docs this endpoint will serve (optional) */
+    if (!duk_is_object(ctx, 0))
+        duk_push_undefined(ctx);
+    else if (duk_get_prop_string(ctx, 0, "protocols")) {
+        duk_uarridx_t i, len;
+        int k;
+
+        if (!duk_is_array(ctx, -1))
+            RP_THROW(ctx, "new Endpoint: protocols must be an Array of \"blobs\", \"gossip\" or \"docs\"");
+        declared = 0;
+        len = (duk_uarridx_t)duk_get_length(ctx, -1);
+        for (i = 0; i < len; i++) {
+            const char *name;
+            duk_get_prop_index(ctx, -1, i);
+            name = duk_is_string(ctx, -1) ? duk_get_string(ctx, -1) : "";
+            for (k = 0; k < 3; k++)
+                if (!strcmp(name, iroh_proto_names[k])) break;
+            if (k == 3)
+                RP_THROW(ctx, "new Endpoint: unknown protocol \"%s\" (use \"blobs\", \"gossip\" or \"docs\")", name);
+            declared |= 1 << k;
+            duk_pop(ctx);
+        }
+        if ((declared & (1 << IROH_PROTO_DOCS)) && (declared & ((1 << IROH_PROTO_BLOBS) | (1 << IROH_PROTO_GOSSIP))))
+            RP_THROW(ctx, "new Endpoint: \"docs\" includes blobs and gossip; list it alone");
+    }
+    duk_pop(ctx);
 
     duk_push_this(ctx);
     this_idx = duk_get_top_index(ctx);
@@ -1942,6 +2361,10 @@ static duk_ret_t duk_rp_iroh_endpoint(duk_context *ctx)
     ictx->base = thr->base;
     ictx->obj_type = IROH_OBJ_ENDPOINT;
     ictx->thiskey = iroh_this_id++;
+    if (declared >= 0) {
+        ictx->flags |= RPIROH_FLAG_PROTOS_DECLARED;
+        ictx->proto_declared = (uint8_t)declared;
+    }
 
     duk_push_pointer(ctx, ictx);
     duk_put_prop_string(ctx, this_idx, DUK_HIDDEN_SYMBOL("ictx"));
@@ -2082,8 +2505,26 @@ static duk_ret_t duk_rp_iroh_ep_close(duk_context *ctx)
     int i;
     GET_ICTX(ctx, ictx, "endpoint.close: not initialized");
 
-    if (ictx->flags & RPIROH_FLAG_CLOSED)
+    if (ictx->flags & (RPIROH_FLAG_CLOSED | RPIROH_FLAG_CLOSING))
         return 0;
+    ictx->flags |= RPIROH_FLAG_CLOSING;
+
+    /* Flush and close any Blobs/Docs/Gossip still open on this endpoint */
+    for (;;) {
+        RPIROH *child;
+        char *err;
+
+        pthread_mutex_lock(&iroh_open_lock);
+        for (child = iroh_open_list; child; child = child->open_next)
+            if (child->parent == ictx && !(child->flags & RPIROH_FLAG_CLOSING))
+                break;
+        pthread_mutex_unlock(&iroh_open_lock);
+        if (!child) break;
+        err = iroh_close_blocking(ctx, child, 1);
+        if (err) free(err);
+    }
+    if (ictx->proto_ev) { event_free(ictx->proto_ev); ictx->proto_ev = NULL; }
+    if (ictx->router) { iroh_router_free(ictx->router); ictx->router = NULL; }
 
     ictx->flags |= RPIROH_FLAG_CLOSED;
 
@@ -2366,15 +2807,84 @@ static duk_ret_t duk_rp_iroh_connect_to(duk_context *ctx)
  * Generic close method (works for any iroh object)
  * ====================================================================== */
 
+/* Blocking close of a Blobs/Docs/Gossip object.  Fires "close" (and "error"
+   first if fire_err and it failed) and frees ictx.  Returns NULL or a
+   malloc'd error string. */
+static char *iroh_close_blocking(duk_context *ctx, RPIROH *ictx, int fire_err)
+{
+    char *err;
+
+    iroh_open_list_remove(ictx);
+    iroh_cancel_pending(ictx);
+    err = iroh_close_and_wait(ictx);
+    if (err && fire_err) iroh_fire_error(ictx, err);
+    iroh_cleanup(ctx, ictx, WITH_CALLBACKS);
+    return err;
+}
+
+/* Blobs/Docs/Gossip: close() blocks until stores are flushed and throws on
+   error; close(callback) returns at once and calls callback(err) when done.
+   GossipTopic: close() is immediate. */
 static duk_ret_t duk_rp_iroh_close(duk_context *ctx)
 {
+    RPIROH *ictx;
+    char *err;
+
     duk_push_this(ctx);
     duk_get_prop_string(ctx, -1, DUK_HIDDEN_SYMBOL("ictx"));
+    ictx = (RPIROH *)duk_get_pointer(ctx, -1);
+    duk_pop_2(ctx);
+
+    if (!ictx || (ictx->flags & (RPIROH_FLAG_CLOSED | RPIROH_FLAG_CLOSING)))
+        return 0;
+
+    if (ictx->obj_type != IROH_OBJ_BLOBS && ictx->obj_type != IROH_OBJ_DOCS &&
+        ictx->obj_type != IROH_OBJ_GOSSIP)
     {
-        RPIROH *ictx = (RPIROH *)duk_get_pointer(ctx, -1);
-        duk_pop_2(ctx);
-        if (ictx && !(ictx->flags & RPIROH_FLAG_CLOSED))
+        iroh_cleanup(ctx, ictx, WITH_CALLBACKS);
+        return 0;
+    }
+
+    if (duk_is_function(ctx, 0)) {
+        uint32_t cb_id = iroh_store_cb(ctx, ictx, 0);
+        IrohAsyncHandle *h;
+
+        iroh_cancel_pending(ictx);
+        /* stays on the open list while closing, so process exit waits for it */
+        pthread_mutex_lock(&iroh_open_lock);
+        ictx->flags |= RPIROH_FLAG_CLOSING;
+        h = iroh_start_close(ictx);
+        pthread_mutex_unlock(&iroh_open_lock);
+
+        if (!h || !iroh_start_async(ictx, h, IROH_OP_CLOSE, (void *)(uintptr_t)cb_id)) {
+            /* could not start: finish now and report through the callback */
+            int havecb;
+
+            duk_push_heapptr(ctx, ictx->thisptr);
+            havecb = iroh_prep_cb(ctx, ictx, cb_id);
+            ictx->flags &= ~RPIROH_FLAG_CLOSING;
             iroh_cleanup(ctx, ictx, WITH_CALLBACKS);
+            if (havecb) {
+                duk_push_string(ctx, "failed to start close");
+                if (duk_pcall_method(ctx, 1) != 0) {
+                    const char *errmsg = rp_push_error(ctx, -1, NULL, rp_print_error_lines);
+                    fprintf(stderr, "Error in close callback:\n%s\n", errmsg);
+                }
+            }
+        }
+        return 0;
+    }
+
+    {
+        /* if the endpoint was waiting on this object for its router, it may proceed */
+        RPIROH *ep = ictx->parent;
+        err = iroh_close_blocking(ctx, ictx, 0);
+        iroh_ep_maybe_build(ep);
+    }
+    if (err) {
+        duk_push_string(ctx, err);
+        free(err);
+        RP_THROW(ctx, "close: %s", duk_get_string(ctx, -1));
     }
     return 0;
 }
@@ -2404,6 +2914,7 @@ static duk_ret_t duk_rp_iroh_gossip(duk_context *ctx)
 
     if (!ep_ictx || ep_ictx->obj_type != IROH_OBJ_ENDPOINT || !ep_ictx->endpoint)
         RP_THROW(ctx, "new Gossip: argument must be a ready Endpoint");
+    iroh_ep_check_proto(ctx, ep_ictx, IROH_PROTO_GOSSIP);
 
     duk_push_this(ctx);
     this_idx = duk_get_top_index(ctx);
@@ -2421,6 +2932,8 @@ static duk_ret_t duk_rp_iroh_gossip(duk_context *ctx)
     ictx->base = thr->base;
     ictx->obj_type = IROH_OBJ_GOSSIP;
     ictx->parent = ep_ictx;
+    iroh_open_list_add(ictx);
+    iroh_ep_add_proto(ep_ictx, ictx, IROH_PROTO_GOSSIP);
     ictx->thiskey = iroh_this_id++;
 
     duk_push_pointer(ctx, ictx);
@@ -2435,7 +2948,7 @@ static duk_ret_t duk_rp_iroh_gossip(duk_context *ctx)
     iroh_put_gs_object(ctx, "iroh_connkeymap", keystr);
     duk_pop(ctx);
 
-    h = iroh_gossip_create_with_router(ep_ictx->endpoint);
+    h = iroh_gossip_create(ep_ictx->endpoint);
     if (!h) RP_THROW(ctx, "new Gossip: failed to start creation");
     iroh_start_async(ictx, h, IROH_OP_GOSSIP_CREATE, NULL);
 
@@ -2583,6 +3096,7 @@ static duk_ret_t duk_rp_iroh_blobs(duk_context *ctx)
 
     if (!ep_ictx || ep_ictx->obj_type != IROH_OBJ_ENDPOINT || !ep_ictx->endpoint)
         RP_THROW(ctx, "new Blobs: argument must be a ready Endpoint");
+    iroh_ep_check_proto(ctx, ep_ictx, IROH_PROTO_BLOBS);
 
     /* Check options */
     if (duk_is_object(ctx, 1)) {
@@ -2608,6 +3122,8 @@ static duk_ret_t duk_rp_iroh_blobs(duk_context *ctx)
     ictx->base = thr->base;
     ictx->obj_type = IROH_OBJ_BLOBS;
     ictx->parent = ep_ictx;
+    iroh_open_list_add(ictx);
+    iroh_ep_add_proto(ep_ictx, ictx, IROH_PROTO_BLOBS);
     ictx->thiskey = iroh_this_id++;
 
     duk_push_pointer(ctx, ictx);
@@ -2621,10 +3137,7 @@ static duk_ret_t duk_rp_iroh_blobs(duk_context *ctx)
     iroh_put_gs_object(ctx, "iroh_connkeymap", keystr);
     duk_pop(ctx);
 
-    if (path)
-        h = iroh_blobs_create_with_router_persistent(ep_ictx->endpoint, path);
-    else
-        h = iroh_blobs_create_with_router(ep_ictx->endpoint);
+    h = iroh_blobs_create_unrouted(ep_ictx->endpoint, path);
 
     if (!h) RP_THROW(ctx, "new Blobs: failed to start creation");
     iroh_start_async(ictx, h, IROH_OP_BLOBS_CREATE, NULL);
@@ -2808,6 +3321,7 @@ static duk_ret_t duk_rp_iroh_docs(duk_context *ctx)
 
     if (!ep_ictx || ep_ictx->obj_type != IROH_OBJ_ENDPOINT || !ep_ictx->endpoint)
         RP_THROW(ctx, "new Docs: argument must be a ready Endpoint");
+    iroh_ep_check_proto(ctx, ep_ictx, IROH_PROTO_DOCS);
 
     if (duk_is_object(ctx, 1)) {
         if (duk_get_prop_string(ctx, 1, "path"))
@@ -2831,6 +3345,8 @@ static duk_ret_t duk_rp_iroh_docs(duk_context *ctx)
     ictx->base = thr->base;
     ictx->obj_type = IROH_OBJ_DOCS;
     ictx->parent = ep_ictx;
+    iroh_open_list_add(ictx);
+    iroh_ep_add_proto(ep_ictx, ictx, IROH_PROTO_DOCS);
     ictx->thiskey = iroh_this_id++;
 
     duk_push_pointer(ctx, ictx);
@@ -2844,10 +3360,7 @@ static duk_ret_t duk_rp_iroh_docs(duk_context *ctx)
     iroh_put_gs_object(ctx, "iroh_connkeymap", keystr);
     duk_pop(ctx);
 
-    if (path)
-        h = iroh_docs_create_with_router_persistent(ep_ictx->endpoint, path);
-    else
-        h = iroh_docs_create_with_router(ep_ictx->endpoint);
+    h = iroh_docs_create_unrouted(ep_ictx->endpoint, path);
 
     if (!h) RP_THROW(ctx, "new Docs: failed to start creation");
     iroh_start_async(ictx, h, IROH_OP_DOCS_CREATE, NULL);
@@ -3250,6 +3763,7 @@ duk_ret_t duk_open_module(duk_context *ctx)
             RP_THROW(ctx, "Failed to initialize iroh: %s", duk_get_string(ctx, -1));
         }
         rp_iroh_is_init = 1;
+        add_exit_func(iroh_close_all_atexit, NULL);
     }
 
     /* Module object */
@@ -3332,7 +3846,7 @@ duk_ret_t duk_open_module(duk_context *ctx)
 
         duk_push_c_function(ctx, duk_rp_iroh_gossip_subscribe, 2);
         duk_put_prop_string(ctx, proto_idx, "subscribe");
-        duk_push_c_function(ctx, duk_rp_iroh_close, 0);
+        duk_push_c_function(ctx, duk_rp_iroh_close, 1);
         duk_put_prop_string(ctx, proto_idx, "close");
         iroh_add_emitter_methods(ctx, proto_idx);
 
@@ -3357,7 +3871,7 @@ duk_ret_t duk_open_module(duk_context *ctx)
         duk_put_prop_string(ctx, proto_idx, "download");
         duk_push_c_function(ctx, duk_rp_iroh_blobs_ticket, 1);
         duk_put_prop_string(ctx, proto_idx, "createTicket");
-        duk_push_c_function(ctx, duk_rp_iroh_close, 0);
+        duk_push_c_function(ctx, duk_rp_iroh_close, 1);
         duk_put_prop_string(ctx, proto_idx, "close");
         iroh_add_emitter_methods(ctx, proto_idx);
 
@@ -3390,7 +3904,7 @@ duk_ret_t duk_open_module(duk_context *ctx)
         duk_put_prop_string(ctx, proto_idx, "createTicket");
         duk_push_c_function(ctx, duk_rp_iroh_docs_join, 2);
         duk_put_prop_string(ctx, proto_idx, "join");
-        duk_push_c_function(ctx, duk_rp_iroh_close, 0);
+        duk_push_c_function(ctx, duk_rp_iroh_close, 1);
         duk_put_prop_string(ctx, proto_idx, "close");
         iroh_add_emitter_methods(ctx, proto_idx);
 

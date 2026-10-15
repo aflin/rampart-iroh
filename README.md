@@ -35,6 +35,7 @@ var ep = new iroh.Endpoint([options]);
 | `relay`     | String or false         | Custom relay server URL, or `false` to disable relaying. |
 | `port`      | Number                  | UDP port to bind (default: random). |
 | `timeout`   | Number                  | Max idle timeout in milliseconds for connections. |
+| `protocols` | Array                   | The built-in protocols this endpoint will serve: any of `"blobs"`, `"gossip"`, `"docs"` (`"docs"` includes blobs and gossip, so list it alone).  See [Protocols on an Endpoint](#protocols-on-an-endpoint). |
 
 ### Properties
 
@@ -66,7 +67,9 @@ ep.connect(remoteAddress, "my-app/1", function(conn) {
 
 #### ep.close()
 
-Gracefully shut down the endpoint and all its connections.
+Gracefully shut down the endpoint and all its connections.  Any Gossip,
+Blobs or Docs still open on the endpoint are closed first (see
+`blobs.close()`), so their data is saved before the endpoint goes away.
 
 ```javascript
 ep.close();
@@ -91,6 +94,37 @@ ep.on("connection", function(conn) {
     console.log("Incoming connection from:", conn.remoteId);
 });
 ```
+
+### Protocols on an Endpoint
+
+An endpoint serves its Blobs, Gossip and Docs through a single set of
+protocols that is fixed once it starts.  There are two ways to say which
+ones an endpoint has:
+
+- **Create them all in the same callback** (usually `"online"`).  The set is
+  whatever was created in that callback; creating another one later throws.
+
+  ```javascript
+  ep.on("online", function() {
+      var blobs  = new iroh.Blobs(ep);
+      var gossip = new iroh.Gossip(ep);
+  });
+  ```
+
+- **List them in the `protocols` option.**  They can then be created in any
+  callback, and are served once all of them exist.  Creating one that is not
+  listed throws.
+
+  ```javascript
+  var ep = new iroh.Endpoint({protocols: ["blobs", "gossip"]});
+  ```
+
+Each object's `"ready"` event fires once the endpoint is serving its
+protocols.  An endpoint can have one of each, and a Docs (which brings its
+own blobs and gossip) cannot share an endpoint with a Blobs or Gossip.
+Connections for the endpoint's own `alpn` protocols still arrive through
+the `"connection"` event.  Closing a Blobs, Gossip or Docs stops it, but it
+cannot be created again on that endpoint.
 
 ### Persistent Identity
 
@@ -319,7 +353,7 @@ var gossip = new iroh.Gossip(endpoint);
 
 | Event     | Callback Arguments | Description |
 |-----------|--------------------|-------------|
-| `"ready"` | *(none)*           | Gossip protocol is initialized and ready. |
+| `"ready"` | *(none)*           | Gossip is ready and being served (see [Protocols on an Endpoint](#protocols-on-an-endpoint)). |
 | `"error"` | `errorMessage`     | An error occurred. |
 
 ### Methods
@@ -344,9 +378,10 @@ gossip.on("ready", function() {
 });
 ```
 
-#### gossip.close()
+#### gossip.close([callback])
 
-Shut down the gossip protocol.
+Leave all topics and shut down the gossip protocol.  Blocks or takes a
+callback, the same as `blobs.close()`.  The endpoint stays open.
 
 ## GossipTopic
 
@@ -441,7 +476,7 @@ var blobs = new iroh.Blobs(endpoint [, options]);
 
 | Event     | Callback Arguments | Description |
 |-----------|--------------------|-------------|
-| `"ready"` | *(none)*           | Blob store is initialized and ready. |
+| `"ready"` | *(none)*           | Blob store is ready and being served (see [Protocols on an Endpoint](#protocols-on-an-endpoint)). |
 | `"error"` | `errorMessage`     | An error occurred. |
 
 ### Methods
@@ -498,6 +533,9 @@ Download a blob from a remote node using a transfer ticket.
 - **callback** (Function) -- Called with the hash (String) of the downloaded
   blob on success.
 
+Only the parts of the blob not already in the local store are transferred,
+so calling `download()` again after an interrupted download resumes it.
+
 ```javascript
 blobs.download(ticket, function(hash) {
     console.log("Downloaded:", hash);
@@ -520,9 +558,30 @@ Returns the ticket string, or `null` if the blob is not found.
 var ticket = blobs.createTicket(hash);
 ```
 
-#### blobs.close()
+#### blobs.close([callback])
 
-Shut down the blob store.
+Stop serving blobs and shut down the blob store, writing any pending data
+to disk.  The endpoint stays open and can be used by other protocols.
+
+- Without a callback, `close()` returns once the store is fully closed, and
+  throws if closing fails or takes longer than 10 seconds.
+- With a callback, `close()` returns at once and calls
+  `callback(err)` when done.  `err` is `undefined` on success, or an error
+  message string.
+
+The `"close"` event fires when the close is complete, in both forms.  A
+second call to `close()` does nothing.
+
+Blobs, Docs and Gossip objects that are never closed are closed
+automatically by `ep.close()`, and when the script exits.
+
+```javascript
+blobs.close();                      // returns when everything is saved
+
+blobs.close(function(err) {         // returns immediately
+    if (err) console.log("close failed:", err);
+});
+```
 
 ### Blob Transfer Example
 
@@ -579,7 +638,7 @@ var docs = new iroh.Docs(endpoint [, options]);
 
 | Event     | Callback Arguments | Description |
 |-----------|--------------------|-------------|
-| `"ready"` | *(none)*           | Document store is initialized and ready. |
+| `"ready"` | *(none)*           | Document store is ready and being served (see [Protocols on an Endpoint](#protocols-on-an-endpoint)). |
 | `"error"` | `errorMessage`     | An error occurred. |
 
 ### Methods
@@ -740,9 +799,11 @@ docs.join(ticket, function(nsId) {
 });
 ```
 
-#### docs.close()
+#### docs.close([callback])
 
-Shut down the document store.
+Stop serving documents, shut down the document engine and its blob store,
+and write any pending data to disk.  Blocks or takes a callback, the same
+as `blobs.close()`.  The endpoint stays open.
 
 ### Buffer Values
 

@@ -628,6 +628,13 @@ extern "C"
      */
     IrohAsyncHandle *iroh_blobs_create_with_router_persistent(const IrohEndpoint *endpoint, const char *path);
 
+    /**
+     * Create a blob store and blobs protocol without a router, to be served by
+     * iroh_router_build().  path NULL = in-memory.  Read results with the
+     * *_from_router_result functions (iroh_router_from_blobs_result returns NULL).
+     */
+    IrohAsyncHandle *iroh_blobs_create_unrouted(const IrohEndpoint *endpoint, const char *path);
+
     /** Get the blob store from a completed create_with_router operation. */
     IrohBlobStore *iroh_blobs_store_from_router_result(IrohAsyncHandle *handle);
 
@@ -717,6 +724,13 @@ extern "C"
      * @param path     Base directory path where data will be stored
      */
     IrohAsyncHandle *iroh_docs_create_with_router_persistent(const IrohEndpoint *endpoint, const char *path);
+
+    /**
+     * Create docs (with its blob store and gossip) without a router, to be served
+     * by iroh_router_build().  path NULL = in-memory.  Read results with the docs
+     * *_result functions (iroh_router_from_docs_result returns NULL).
+     */
+    IrohAsyncHandle *iroh_docs_create_unrouted(const IrohEndpoint *endpoint, const char *path);
 
     /** Get the docs protocol from a completed create_with_router operation. */
     IrohDocs *iroh_docs_from_router_result(IrohAsyncHandle *handle);
@@ -883,6 +897,39 @@ extern "C"
 
     /** Free docs protocol. */
     void iroh_docs_free(IrohDocs *docs);
+
+    /* ========================================================================
+     * SHARED ROUTER
+     * ======================================================================== */
+
+    /**
+     * Build the single router for an endpoint from protocols created with the
+     * *_unrouted / iroh_gossip_create functions.  Any of blobs, gossip, docs may
+     * be NULL; docs also serves its own blobs and gossip.  The endpoint's own
+     * ALPNs (from its config) are included, and their connections are returned
+     * by iroh_endpoint_accept().  The router cannot be changed once built.
+     */
+    IrohRouter *iroh_router_build(const IrohEndpoint *endpoint, const IrohBlobsProtocol *blobs,
+                                  const IrohGossip *gossip, const IrohDocs *docs);
+
+    /* ========================================================================
+     * CLOSE (stop serving, flush stores)
+     * Each takes ownership of the pointers passed (any may be NULL) and
+     * returns a handle that completes when the close is done, fails, or
+     * exceeds timeout_ms.  The endpoint is left open.
+     * ======================================================================== */
+
+    /** Stop the blobs router and shut down its store. */
+    IrohAsyncHandle *iroh_blobs_close(IrohRouter *router, IrohBlobsProtocol *blobs,
+                                      IrohBlobStore *store, uint64_t timeout_ms);
+
+    /** Stop the docs router, shut down the docs engine, then its blob store. */
+    IrohAsyncHandle *iroh_docs_close(IrohRouter *router, IrohDocs *docs,
+                                     IrohBlobStore *store, uint64_t timeout_ms);
+
+    /** Stop the gossip router, leave all topics and stop the gossip actor. */
+    IrohAsyncHandle *iroh_gossip_close(IrohRouter *router, IrohGossip *gossip,
+                                       uint64_t timeout_ms);
 
     /** Get the ALPN for docs protocol. Free with iroh_string_free(). */
     char *iroh_docs_alpn(void);

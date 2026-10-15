@@ -221,7 +221,7 @@ pub struct IrohPublicKey(PublicKey);
 
 #[no_mangle]
 pub extern "C" fn iroh_secret_key_generate() -> *mut IrohSecretKey {
-    Box::into_raw(Box::new(IrohSecretKey(SecretKey::generate(&mut rand::rng()))))
+    Box::into_raw(Box::new(IrohSecretKey(SecretKey::generate())))
 }
 
 #[no_mangle]
@@ -358,7 +358,42 @@ pub extern "C" fn iroh_endpoint_addr_from_string(s: *const c_char) -> *mut IrohE
 // Endpoint
 // ============================================================================
 
-pub struct IrohEndpoint(Endpoint);
+pub struct IrohEndpoint(Endpoint, Arc<EpAccept>);
+
+/// Where iroh_endpoint_accept gets connections.  Until a protocol router is built
+/// (iroh_router_build) it accepts straight from the endpoint; after that the router
+/// owns accepting and forwards connections for the endpoint's own ALPNs here.
+pub struct EpAccept {
+    custom_alpns: Vec<Vec<u8>>,
+    routed: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+    tx: tokio::sync::mpsc::UnboundedSender<Connection>,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Connection>>,
+}
+
+impl EpAccept {
+    fn new(custom_alpns: Vec<Vec<u8>>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            custom_alpns,
+            routed: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+            tx,
+            rx: tokio::sync::Mutex::new(rx),
+        }
+    }
+}
+
+/// Router handler for the endpoint's own ALPNs: hands the connection to iroh_endpoint_accept.
+#[derive(Debug, Clone)]
+struct ForwardHandler(tokio::sync::mpsc::UnboundedSender<Connection>);
+
+impl iroh::protocol::ProtocolHandler for ForwardHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), iroh::protocol::AcceptError> {
+        let _ = self.0.send(connection);
+        Ok(())
+    }
+}
 
 // Relay mode enum
 #[repr(C)]
@@ -629,7 +664,7 @@ pub extern "C" fn iroh_endpoint_create(config: *mut IrohEndpointConfig) -> *mut 
     };
     
     runtime.spawn(async move {
-        let mut builder = Endpoint::builder();
+        let mut builder = Endpoint::builder(iroh::endpoint::presets::N0);
         
         // Identity
         if let Some(key) = config.secret_key {
@@ -637,6 +672,7 @@ pub extern "C" fn iroh_endpoint_create(config: *mut IrohEndpointConfig) -> *mut 
         }
         
         // ALPNs
+        let custom_alpns = config.alpns.clone();
         if !config.alpns.is_empty() {
             builder = builder.alpns(config.alpns);
         }
@@ -680,12 +716,12 @@ pub extern "C" fn iroh_endpoint_create(config: *mut IrohEndpointConfig) -> *mut 
         }
         
         // Note: Transport config options (max_idle_timeout, keep_alive_interval) 
-        // require direct access to quinn::TransportConfig which isn't exposed
-        // in the same way in iroh 0.96. These options are currently not applied.
-        // TODO: Check if iroh exposes a way to configure these in future versions.
+        // are not applied yet.  TODO: iroh 1.x exposes Builder::transport_config.
         
         match builder.bind().await {
-            Ok(endpoint) => { handle_clone.complete_with_result(IrohEndpoint(endpoint)); }
+            Ok(endpoint) => {
+                handle_clone.complete_with_result(IrohEndpoint(endpoint, Arc::new(EpAccept::new(custom_alpns))));
+            }
             Err(e) => { handle_clone.complete_with_error(format!("Failed to bind endpoint: {}", e)); }
         }
     });
@@ -796,14 +832,32 @@ pub extern "C" fn iroh_endpoint_accept(endpoint: *const IrohEndpoint) -> *mut Ir
     let handle = match IrohAsyncHandle::new() { Ok(h) => h, Err(_) => { set_last_error("Failed to create async handle"); return ptr::null_mut(); } };
     let handle_clone = handle.clone();
     let handle_ptr = Arc::into_raw(handle);
-    let ep_ptr = endpoint as usize;
+    let ep = unsafe { (*endpoint).0.clone() };
+    let st = unsafe { (*endpoint).1.clone() };
     runtime.spawn(async move {
-        let ep = unsafe { &(*(ep_ptr as *const IrohEndpoint)).0 };
-        match ep.accept().await {
-            Some(incoming) => match incoming.await {
-                Ok(conn) => { handle_clone.complete_with_result(IrohConnection(Arc::new(conn))); }
-                Err(e) => { handle_clone.complete_with_error(format!("Failed to accept: {}", e)); }
-            },
+        use std::sync::atomic::Ordering;
+        // Accept from the endpoint until a router takes over, then from the router's forwards.
+        let routed = st.notify.notified();
+        tokio::pin!(routed);
+        routed.as_mut().enable();
+        if !st.routed.load(Ordering::SeqCst) {
+            tokio::select! {
+                incoming = ep.accept() => {
+                    match incoming {
+                        Some(incoming) => match incoming.await {
+                            Ok(conn) => { handle_clone.complete_with_result(IrohConnection(Arc::new(conn))); }
+                            Err(e) => { handle_clone.complete_with_error(format!("Failed to accept: {}", e)); }
+                        },
+                        None => { handle_clone.complete_with_error("Endpoint closed"); }
+                    }
+                    return;
+                }
+                _ = &mut routed => {}
+            }
+        }
+        let next = st.rx.lock().await.recv().await;
+        match next {
+            Some(conn) => { handle_clone.complete_with_result(IrohConnection(Arc::new(conn))); }
             None => { handle_clone.complete_with_error("Endpoint closed"); }
         }
     });
@@ -1585,6 +1639,46 @@ pub extern "C" fn iroh_router_free(router: *mut IrohRouter) {
     if !router.is_null() { unsafe { drop(Box::from_raw(router)); } }
 }
 
+/// Build the one router for an endpoint from the protocols created on it without a router
+/// (any of blobs, gossip, docs may be NULL; docs brings its own blobs and gossip handlers).
+/// The endpoint's own ALPNs (from its config) are included and their connections are
+/// delivered through iroh_endpoint_accept.  The router is fixed once built.
+#[no_mangle]
+pub extern "C" fn iroh_router_build(
+    endpoint: *const IrohEndpoint,
+    blobs: *const IrohBlobsProtocol,
+    gossip: *const IrohGossip,
+    docs: *const IrohDocs,
+) -> *mut IrohRouter {
+    if endpoint.is_null() { set_last_error("NULL endpoint"); return ptr::null_mut(); }
+    let runtime = match get_runtime() { Some(rt) => rt, None => { set_last_error("Runtime not initialized"); return ptr::null_mut(); } };
+    let (ep, st) = unsafe { ((*endpoint).0.clone(), (*endpoint).1.clone()) };
+
+    let _guard = runtime.enter();
+    let mut builder = Router::builder(ep);
+    if !blobs.is_null() {
+        builder = builder.accept(iroh_blobs::ALPN, unsafe { (*blobs).0.clone() });
+    }
+    if !gossip.is_null() {
+        builder = builder.accept(iroh_gossip::ALPN, unsafe { (*gossip).0.clone() });
+    }
+    if !docs.is_null() {
+        let d = unsafe { &*docs };
+        builder = builder
+            .accept(iroh_blobs::ALPN, d.blobs.clone())
+            .accept(iroh_gossip::ALPN, d.gossip.clone())
+            .accept(iroh_docs::ALPN, d.docs.clone());
+    }
+    for alpn in &st.custom_alpns {
+        builder = builder.accept(alpn.clone(), ForwardHandler(st.tx.clone()));
+    }
+    let router = builder.spawn();
+    // a pending iroh_endpoint_accept switches over to the router's forwards
+    st.routed.store(true, std::sync::atomic::Ordering::SeqCst);
+    st.notify.notify_waiters();
+    Box::into_raw(Box::new(IrohRouter(router)))
+}
+
 // ============================================================================
 // IROH-BLOBS PROTOCOL
 // ============================================================================
@@ -1635,7 +1729,7 @@ pub struct IrohBlobTicket(BlobTicket);
 struct BlobsWithRouter {
     store: BlobStoreInner,
     blobs: BlobsProtocol,
-    router: Router,
+    router: Option<Router>,
 }
 
 /// Create a blob hash from a string (hex or base32)
@@ -1679,6 +1773,10 @@ pub extern "C" fn iroh_blob_hash_free(hash: *mut IrohBlobHash) {
 /// This sets up an in-memory store and router to accept blob requests
 #[no_mangle]
 pub extern "C" fn iroh_blobs_create_with_router(endpoint: *const IrohEndpoint) -> *mut IrohAsyncHandle {
+    blobs_create_mem(endpoint, true)
+}
+
+fn blobs_create_mem(endpoint: *const IrohEndpoint, routed: bool) -> *mut IrohAsyncHandle {
     if endpoint.is_null() { set_last_error("NULL endpoint"); return ptr::null_mut(); }
     let runtime = match get_runtime() { Some(rt) => rt, None => { set_last_error("Runtime not initialized"); return ptr::null_mut(); } };
     let handle = match IrohAsyncHandle::new() { Ok(h) => h, Err(_) => { set_last_error("Failed to create async handle"); return ptr::null_mut(); } };
@@ -1695,9 +1793,9 @@ pub extern "C" fn iroh_blobs_create_with_router(endpoint: *const IrohEndpoint) -
         let blobs = BlobsProtocol::new(&store, None);
         
         // Create router and register blobs protocol
-        let router = Router::builder(ep)
-            .accept(iroh_blobs::ALPN, blobs.clone())
-            .spawn();
+        let router = if routed {
+            Some(Router::builder(ep).accept(iroh_blobs::ALPN, blobs.clone()).spawn())
+        } else { None };
         
         handle_clone.complete_with_result(BlobsWithRouter { 
             store: BlobStoreInner::Memory(store), 
@@ -1716,6 +1814,18 @@ pub extern "C" fn iroh_blobs_create_with_router_persistent(
     endpoint: *const IrohEndpoint,
     path: *const c_char,
 ) -> *mut IrohAsyncHandle {
+    blobs_create_fs(endpoint, path, true)
+}
+
+/// Create a blob store and blobs protocol without a router (see iroh_router_build).
+/// path NULL = in-memory store.  Results are read with the *_from_router_result functions;
+/// iroh_router_from_blobs_result returns NULL.
+#[no_mangle]
+pub extern "C" fn iroh_blobs_create_unrouted(endpoint: *const IrohEndpoint, path: *const c_char) -> *mut IrohAsyncHandle {
+    if path.is_null() { blobs_create_mem(endpoint, false) } else { blobs_create_fs(endpoint, path, false) }
+}
+
+fn blobs_create_fs(endpoint: *const IrohEndpoint, path: *const c_char, routed: bool) -> *mut IrohAsyncHandle {
     if endpoint.is_null() { set_last_error("NULL endpoint"); return ptr::null_mut(); }
     if path.is_null() { set_last_error("NULL path"); return ptr::null_mut(); }
     
@@ -1746,9 +1856,9 @@ pub extern "C" fn iroh_blobs_create_with_router_persistent(
                 let blobs = BlobsProtocol::new(&store, None);
                 
                 // Create router and register blobs protocol
-                let router = Router::builder(ep)
-                    .accept(iroh_blobs::ALPN, blobs.clone())
-                    .spawn();
+                let router = if routed {
+                    Some(Router::builder(ep).accept(iroh_blobs::ALPN, blobs.clone()).spawn())
+                } else { None };
                 
                 handle_clone.complete_with_result(BlobsWithRouter { 
                     store: BlobStoreInner::Filesystem(store), 
@@ -1777,7 +1887,7 @@ pub extern "C" fn iroh_blobs_store_from_router_result(handle: *mut IrohAsyncHand
             Some(result) => {
                 if let Ok(bwr) = result.downcast::<BlobsWithRouter>() {
                     // Store the blobs and router back for later retrieval
-                    *(*handle).result.lock() = Some(Box::new((bwr.blobs, IrohRouter(bwr.router))));
+                    *(*handle).result.lock() = Some(Box::new((bwr.blobs, bwr.router.map(IrohRouter))));
                     Box::into_raw(Box::new(IrohBlobStore(bwr.store)))
                 } else { ptr::null_mut() }
             }
@@ -1795,10 +1905,10 @@ pub extern "C" fn iroh_blobs_protocol_from_router_result(handle: *mut IrohAsyncH
         
         match result_opt {
             Some(result) => {
-                if let Ok(boxed) = result.downcast::<(BlobsProtocol, IrohRouter)>() {
+                if let Ok(boxed) = result.downcast::<(BlobsProtocol, Option<IrohRouter>)>() {
                     let (blobs, router) = *boxed;
                     // Store the router back for later retrieval
-                    *(*handle).result.lock() = Some(Box::new(router));
+                    if let Some(router) = router { *(*handle).result.lock() = Some(Box::new(router)); }
                     Box::into_raw(Box::new(IrohBlobsProtocol(blobs)))
                 } else { ptr::null_mut() }
             }
@@ -2036,10 +2146,11 @@ pub extern "C" fn iroh_blobs_download(
             }
         };
 
-        // Use execute_get to fetch the blob data into our local store
-        let request = iroh_blobs::protocol::GetRequest::blob(hash);
-        match blobs.remote().execute_get(conn, request).await {
-            Ok(_stats) => {
+        // fetch() requests only the ranges not already in the local store, so a
+        // download that was cut off resumes where it stopped
+        match blobs.remote().fetch(conn, hash).await {
+            Ok(stats) => {
+                tracing::info!("blob {} downloaded, {} bytes fetched", hash, stats.total_bytes_read());
                 handle_clone.complete_with_result(IrohBlobHash(hash));
             }
             Err(e) => {
@@ -2083,6 +2194,9 @@ pub extern "C" fn iroh_blobs_alpn() -> *mut c_char {
 pub struct IrohDocs {
     docs: Docs,
     blobs_store: BlobStoreInner,
+    // the handlers docs needs served alongside it (see iroh_router_build)
+    blobs: BlobsProtocol,
+    gossip: Gossip,
 }
 
 /// Opaque handle for an author ID
@@ -2100,7 +2214,7 @@ struct DocsWithRouter {
     blobs_store: BlobStoreInner,
     blobs: BlobsProtocol,
     gossip: Gossip,
-    router: Router,
+    router: Option<Router>,
 }
 
 /// Create docs protocol with all dependencies (blobs, gossip, router)
@@ -2108,6 +2222,10 @@ struct DocsWithRouter {
 /// Uses in-memory storage (data is lost when the process exits)
 #[no_mangle]
 pub extern "C" fn iroh_docs_create_with_router(endpoint: *const IrohEndpoint) -> *mut IrohAsyncHandle {
+    docs_create_mem(endpoint, true)
+}
+
+fn docs_create_mem(endpoint: *const IrohEndpoint, routed: bool) -> *mut IrohAsyncHandle {
     if endpoint.is_null() { set_last_error("NULL endpoint"); return ptr::null_mut(); }
     let runtime = match get_runtime() { Some(rt) => rt, None => { set_last_error("Runtime not initialized"); return ptr::null_mut(); } };
     let handle = match IrohAsyncHandle::new() { Ok(h) => h, Err(_) => { set_last_error("Failed to create async handle"); return ptr::null_mut(); } };
@@ -2130,11 +2248,13 @@ pub extern "C" fn iroh_docs_create_with_router(endpoint: *const IrohEndpoint) ->
         match Docs::memory().spawn(ep.clone(), blobs_store.clone().into(), gossip.clone()).await {
             Ok(docs) => {
                 // Create router and register all protocols
-                let router = Router::builder(ep)
-                    .accept(iroh_blobs::ALPN, blobs.clone())
-                    .accept(iroh_gossip::ALPN, gossip.clone())
-                    .accept(iroh_docs::ALPN, docs.clone())
-                    .spawn();
+                let router = if routed {
+                    Some(Router::builder(ep)
+                        .accept(iroh_blobs::ALPN, blobs.clone())
+                        .accept(iroh_gossip::ALPN, gossip.clone())
+                        .accept(iroh_docs::ALPN, docs.clone())
+                        .spawn())
+                } else { None };
                 
                 handle_clone.complete_with_result(DocsWithRouter {
                     docs,
@@ -2159,6 +2279,18 @@ pub extern "C" fn iroh_docs_create_with_router_persistent(
     endpoint: *const IrohEndpoint,
     path: *const c_char,
 ) -> *mut IrohAsyncHandle {
+    docs_create_fs(endpoint, path, true)
+}
+
+/// Create docs (with its blob store and gossip) without a router (see iroh_router_build).
+/// path NULL = in-memory.  Results are read with the docs *_result functions;
+/// iroh_router_from_docs_result returns NULL.
+#[no_mangle]
+pub extern "C" fn iroh_docs_create_unrouted(endpoint: *const IrohEndpoint, path: *const c_char) -> *mut IrohAsyncHandle {
+    if path.is_null() { docs_create_mem(endpoint, false) } else { docs_create_fs(endpoint, path, false) }
+}
+
+fn docs_create_fs(endpoint: *const IrohEndpoint, path: *const c_char, routed: bool) -> *mut IrohAsyncHandle {
     if endpoint.is_null() { set_last_error("NULL endpoint"); return ptr::null_mut(); }
     if path.is_null() { set_last_error("NULL path"); return ptr::null_mut(); }
     
@@ -2204,11 +2336,13 @@ pub extern "C" fn iroh_docs_create_with_router_persistent(
                 match Docs::persistent(docs_path).spawn(ep.clone(), blobs_store.clone().into(), gossip.clone()).await {
                     Ok(docs) => {
                         // Create router and register all protocols
-                        let router = Router::builder(ep)
-                            .accept(iroh_blobs::ALPN, blobs.clone())
-                            .accept(iroh_gossip::ALPN, gossip.clone())
-                            .accept(iroh_docs::ALPN, docs.clone())
-                            .spawn();
+                        let router = if routed {
+                            Some(Router::builder(ep)
+                                .accept(iroh_blobs::ALPN, blobs.clone())
+                                .accept(iroh_gossip::ALPN, gossip.clone())
+                                .accept(iroh_docs::ALPN, docs.clone())
+                                .spawn())
+                        } else { None };
                         
                         handle_clone.complete_with_result(DocsWithRouter {
                             docs,
@@ -2249,8 +2383,9 @@ pub extern "C" fn iroh_docs_from_router_result(handle: *mut IrohAsyncHandle) -> 
                         BlobStoreInner::Memory(s) => BlobStoreInner::Memory(s.clone()),
                         BlobStoreInner::Filesystem(s) => BlobStoreInner::Filesystem(s.clone()),
                     };
-                    *(*handle).result.lock() = Some(Box::new((dwr.blobs_store, dwr.blobs, dwr.gossip, IrohRouter(dwr.router))));
-                    Box::into_raw(Box::new(IrohDocs { docs: dwr.docs, blobs_store: store_for_docs }))
+                    let (blobs, gossip) = (dwr.blobs.clone(), dwr.gossip.clone());
+                    *(*handle).result.lock() = Some(Box::new((dwr.blobs_store, dwr.blobs, dwr.gossip, dwr.router.map(IrohRouter))));
+                    Box::into_raw(Box::new(IrohDocs { docs: dwr.docs, blobs_store: store_for_docs, blobs, gossip }))
                 } else { ptr::null_mut() }
             }
             None => ptr::null_mut(),
@@ -2267,7 +2402,7 @@ pub extern "C" fn iroh_blobs_store_from_docs_result(handle: *mut IrohAsyncHandle
         
         match result_opt {
             Some(result) => {
-                if let Ok(boxed) = result.downcast::<(BlobStoreInner, BlobsProtocol, Gossip, IrohRouter)>() {
+                if let Ok(boxed) = result.downcast::<(BlobStoreInner, BlobsProtocol, Gossip, Option<IrohRouter>)>() {
                     let (store, blobs, gossip, router) = *boxed;
                     *(*handle).result.lock() = Some(Box::new((blobs, gossip, router)));
                     Box::into_raw(Box::new(IrohBlobStore(store)))
@@ -2287,9 +2422,9 @@ pub extern "C" fn iroh_router_from_docs_result(handle: *mut IrohAsyncHandle) -> 
         
         match result_opt {
             Some(result) => {
-                if let Ok(boxed) = result.downcast::<(BlobsProtocol, Gossip, IrohRouter)>() {
+                if let Ok(boxed) = result.downcast::<(BlobsProtocol, Gossip, Option<IrohRouter>)>() {
                     let (_blobs, _gossip, router) = *boxed;
-                    Box::into_raw(Box::new(router))
+                    router.map(|r| Box::into_raw(Box::new(r))).unwrap_or(ptr::null_mut())
                 } else { ptr::null_mut() }
             }
             None => ptr::null_mut(),
@@ -3077,17 +3212,19 @@ pub extern "C" fn iroh_docs_join(
                         match event {
                             Ok(iroh_docs::engine::LiveEvent::SyncFinished(ev)) => {
                                 tracing::info!("SyncFinished event: {:?}", ev);
+                                // A failed attempt is normal when both peers connect at once
+                                // (one side aborts with AlreadySyncing); wait for one that succeeds.
+                                if ev.result.is_err() {
+                                    continue;
+                                }
                                 sync_finished = true;
-                                // Wait a bit more for content to download
+                                // only content readiness reported after this sync counts
+                                content_ready = false;
                                 if entries_received == 0 {
                                     // No entries, we're done
                                     return true;
                                 }
-                                // If we already have content_ready, we're done
-                                if content_ready {
-                                    return true;
-                                }
-                                // Otherwise wait a bit more for content
+                                // Otherwise wait for PendingContentReady
                                 continue;
                             }
                             Ok(iroh_docs::engine::LiveEvent::PendingContentReady) => {
@@ -3161,6 +3298,89 @@ pub extern "C" fn iroh_docs_join_result(handle: *mut IrohAsyncHandle) -> *mut Ir
 #[no_mangle]
 pub extern "C" fn iroh_docs_free(docs: *mut IrohDocs) {
     if !docs.is_null() { unsafe { drop(Box::from_raw(docs)); } }
+}
+
+// ============================================================================
+// CLOSE: stop serving a protocol and wait until its stores are flushed
+// ============================================================================
+
+fn take_box<T>(p: *mut T) -> Option<Box<T>> {
+    if p.is_null() { None } else { Some(unsafe { Box::from_raw(p) }) }
+}
+
+/// Run a close sequence on the runtime; the handle completes when it is done,
+/// fails, or exceeds timeout_ms.
+fn spawn_close<F>(what: &'static str, timeout_ms: u64, fut: F) -> *mut IrohAsyncHandle
+where F: std::future::Future<Output = Result<(), String>> + Send + 'static {
+    let runtime = match get_runtime() { Some(rt) => rt, None => { set_last_error("Runtime not initialized"); return ptr::null_mut(); } };
+    let handle = match IrohAsyncHandle::new() { Ok(h) => h, Err(_) => { set_last_error("Failed to create async handle"); return ptr::null_mut(); } };
+    let handle_clone = handle.clone();
+    let handle_ptr = Arc::into_raw(handle);
+    runtime.spawn(async move {
+        match tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), fut).await {
+            Ok(Ok(())) => handle_clone.complete_with_result(()),
+            Ok(Err(e)) => handle_clone.complete_with_error(format!("{} close failed: {}", what, e)),
+            Err(_) => handle_clone.complete_with_error(format!("{} close timed out after {}ms", what, timeout_ms)),
+        }
+    });
+    handle_ptr as *mut IrohAsyncHandle
+}
+
+/// Close a blobs instance: stop its router (the endpoint stays open), then shut
+/// down the store so everything is on disk.  Takes ownership of all pointers (any may be NULL).
+#[no_mangle]
+pub extern "C" fn iroh_blobs_close(router: *mut IrohRouter, blobs: *mut IrohBlobsProtocol,
+                                   store: *mut IrohBlobStore, timeout_ms: u64) -> *mut IrohAsyncHandle {
+    let (router, blobs, store) = (take_box(router), take_box(blobs), take_box(store));
+    spawn_close("blobs", timeout_ms, async move {
+        drop(router);
+        drop(blobs);
+        match store {
+            Some(s) => match &s.0 {
+                BlobStoreInner::Memory(m) => m.shutdown().await.map_err(|e| e.to_string()),
+                BlobStoreInner::Filesystem(f) => f.shutdown().await.map_err(|e| e.to_string()),
+            },
+            None => Ok(()),
+        }
+    })
+}
+
+/// Close a docs instance: stop its router, shut down the docs engine, then its blob store.
+/// Takes ownership of all pointers (any may be NULL).
+#[no_mangle]
+pub extern "C" fn iroh_docs_close(router: *mut IrohRouter, docs: *mut IrohDocs,
+                                  store: *mut IrohBlobStore, timeout_ms: u64) -> *mut IrohAsyncHandle {
+    let (router, docs, store) = (take_box(router), take_box(docs), take_box(store));
+    spawn_close("docs", timeout_ms, async move {
+        drop(router);
+        let mut stores: Vec<BlobStoreInner> = Vec::new();
+        if let Some(d) = docs {
+            iroh::protocol::ProtocolHandler::shutdown(&d.docs).await;
+            stores.push(d.blobs_store);
+        }
+        if let Some(s) = store { stores.push(s.0); }
+        // both entries are clones of one store; shutting down the first is enough
+        match stores.first() {
+            Some(BlobStoreInner::Memory(m)) => m.shutdown().await.map_err(|e| e.to_string()),
+            Some(BlobStoreInner::Filesystem(f)) => f.shutdown().await.map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    })
+}
+
+/// Close a gossip instance: stop its router, then leave all topics and stop the gossip actor.
+/// Takes ownership of both pointers (either may be NULL).
+#[no_mangle]
+pub extern "C" fn iroh_gossip_close(router: *mut IrohRouter, gossip: *mut IrohGossip,
+                                    timeout_ms: u64) -> *mut IrohAsyncHandle {
+    let (router, gossip) = (take_box(router), take_box(gossip));
+    spawn_close("gossip", timeout_ms, async move {
+        drop(router);
+        match gossip {
+            Some(g) => g.0.shutdown().await.map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    })
 }
 
 /// Get the ALPN for docs protocol

@@ -745,6 +745,28 @@ IrohNamespaceId *iroh_docs_join_result(IrohAsyncHandle *handle);
 
 // Cleanup
 void iroh_docs_free(IrohDocs *docs);
+
+// Close and flush (async).  Each takes ownership of the pointers (any may be
+// NULL); the handle completes when stores are on disk, on error, or after
+// timeout_ms.  The endpoint stays open.  Use these instead of the *_free
+// functions when data must be saved.
+IrohAsyncHandle *iroh_blobs_close(IrohRouter *router, IrohBlobsProtocol *blobs,
+                                  IrohBlobStore *store, uint64_t timeout_ms);
+IrohAsyncHandle *iroh_docs_close(IrohRouter *router, IrohDocs *docs,
+                                 IrohBlobStore *store, uint64_t timeout_ms);
+IrohAsyncHandle *iroh_gossip_close(IrohRouter *router, IrohGossip *gossip,
+                                   uint64_t timeout_ms);
+
+// One router for several protocols on an endpoint.  Each *_create_with_router
+// call starts its own router, and a router replaces the endpoint's protocol
+// list, so only one of them can be used per endpoint.  To serve several,
+// create them without a router, then build one router for all of them
+// (it cannot be changed afterwards).  path NULL = in-memory.
+IrohAsyncHandle *iroh_blobs_create_unrouted(const IrohEndpoint *endpoint, const char *path);
+IrohAsyncHandle *iroh_docs_create_unrouted(const IrohEndpoint *endpoint, const char *path);
+// (gossip: iroh_gossip_create / iroh_gossip_create_result)
+IrohRouter *iroh_router_build(const IrohEndpoint *endpoint, const IrohBlobsProtocol *blobs,
+                              const IrohGossip *gossip, const IrohDocs *docs);
 ```
 
 #### Docs Example
