@@ -168,6 +168,16 @@ static int rp_iroh_is_init = 0;
 static RPIROH *iroh_open_list = NULL;
 static pthread_mutex_t iroh_open_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* iroh runs on runtime threads started when the module loads; fork() does not
+   copy them, so in a forked child any call into iroh would hang or abort */
+static pid_t iroh_runtime_pid = 0;
+
+#define IROH_CHECK_FORK(ctx) do { \
+    if (iroh_runtime_pid && getpid() != iroh_runtime_pid) \
+        RP_THROW((ctx), "rampart-iroh cannot be used in a forked child process " \
+                        "(its runtime threads do not survive fork); use it before forking or in the parent"); \
+} while (0)
+
 /* ======================================================================
  * Forward Declarations
  * ====================================================================== */
@@ -388,6 +398,7 @@ static duk_ret_t duk_rp_iroh_on(duk_context *ctx)
     duk_pop(ctx);
 
     if (ictx && !(ictx->flags & RPIROH_FLAG_CLOSED)) {
+        IROH_CHECK_FORK(ctx);
         if (ictx->obj_type == IROH_OBJ_ENDPOINT && strcmp(evname, "connection") == 0) {
             if (ictx->endpoint && !(ictx->flags & RPIROH_FLAG_ACCEPTING))
                 iroh_start_accept_loop(ictx);
@@ -426,6 +437,7 @@ static duk_ret_t duk_rp_iroh_once(duk_context *ctx)
     duk_pop(ctx);
 
     if (ictx && !(ictx->flags & RPIROH_FLAG_CLOSED)) {
+        IROH_CHECK_FORK(ctx);
         if (ictx->obj_type == IROH_OBJ_ENDPOINT && strcmp(evname, "connection") == 0) {
             if (ictx->endpoint && !(ictx->flags & RPIROH_FLAG_ACCEPTING))
                 iroh_start_accept_loop(ictx);
@@ -2290,6 +2302,7 @@ static void iroh_dispatch_result(RPIROH_ASYNC *aop, IrohAsyncState state)
 #define GET_ICTX(ctx, varname, errmsg) \
     RPIROH *varname; \
     do { \
+        IROH_CHECK_FORK(ctx); \
         duk_push_this(ctx); \
         duk_get_prop_string((ctx), -1, DUK_HIDDEN_SYMBOL("ictx")); \
         varname = (RPIROH *)duk_get_pointer((ctx), -1); \
@@ -2313,6 +2326,7 @@ static duk_ret_t duk_rp_iroh_endpoint(duk_context *ctx)
 
     if (!duk_is_constructor_call(ctx))
         return DUK_RET_TYPE_ERROR;
+    IROH_CHECK_FORK(ctx);
 
     /* protocols: the Blobs/Gossip/Docs this endpoint will serve (optional) */
     if (!duk_is_object(ctx, 0))
@@ -2837,6 +2851,7 @@ static duk_ret_t duk_rp_iroh_close(duk_context *ctx)
 
     if (!ictx || (ictx->flags & (RPIROH_FLAG_CLOSED | RPIROH_FLAG_CLOSING)))
         return 0;
+    IROH_CHECK_FORK(ctx);
 
     if (ictx->obj_type != IROH_OBJ_BLOBS && ictx->obj_type != IROH_OBJ_DOCS &&
         ictx->obj_type != IROH_OBJ_GOSSIP)
@@ -2903,6 +2918,7 @@ static duk_ret_t duk_rp_iroh_gossip(duk_context *ctx)
 
     if (!duk_is_constructor_call(ctx))
         return DUK_RET_TYPE_ERROR;
+    IROH_CHECK_FORK(ctx);
 
     /* Get endpoint from arg 0 */
     if (!duk_is_object(ctx, 0))
@@ -3086,6 +3102,7 @@ static duk_ret_t duk_rp_iroh_blobs(duk_context *ctx)
 
     if (!duk_is_constructor_call(ctx))
         return DUK_RET_TYPE_ERROR;
+    IROH_CHECK_FORK(ctx);
 
     if (!duk_is_object(ctx, 0))
         RP_THROW(ctx, "new Blobs: first argument must be an Endpoint object");
@@ -3311,6 +3328,7 @@ static duk_ret_t duk_rp_iroh_docs(duk_context *ctx)
 
     if (!duk_is_constructor_call(ctx))
         return DUK_RET_TYPE_ERROR;
+    IROH_CHECK_FORK(ctx);
 
     if (!duk_is_object(ctx, 0))
         RP_THROW(ctx, "new Docs: first argument must be an Endpoint object");
@@ -3749,6 +3767,10 @@ duk_ret_t duk_open_module(duk_context *ctx)
 {
     duk_idx_t mod_idx, ep_con_idx, proto_idx;
 
+    /* iroh's runtime threads run code in this library until the process ends,
+       so it must not be unmapped at exit (FreeBSD crashed in dlclose) */
+    rp_module_no_unload();
+
     /* Initialize iroh runtime (once) */
     if (!rp_iroh_is_init) {
         IrohError err = iroh_init();
@@ -3763,6 +3785,7 @@ duk_ret_t duk_open_module(duk_context *ctx)
             RP_THROW(ctx, "Failed to initialize iroh: %s", duk_get_string(ctx, -1));
         }
         rp_iroh_is_init = 1;
+        iroh_runtime_pid = getpid();
         add_exit_func(iroh_close_all_atexit, NULL);
     }
 

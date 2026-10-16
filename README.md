@@ -13,6 +13,11 @@ network with NAT traversal via relay servers.
 var iroh = require("rampart-iroh");
 ```
 
+iroh runs on background threads that `fork()` does not copy, so iroh objects
+cannot be used in a process created with `rampart.utils.fork()` or
+`rampart.utils.daemon()` after the module was loaded; doing so throws an
+error.  Fork or daemonize first, then load and use the module.
+
 ## Endpoint
 
 An Endpoint is the foundation of all iroh networking. It creates a QUIC

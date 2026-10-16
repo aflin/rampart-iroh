@@ -3208,29 +3208,45 @@ pub extern "C" fn iroh_docs_join(
                 let mut entries_received = 0u64;
                 
                 let sync_result = tokio::time::timeout(timeout, async {
-                    while let Some(event) = events.next().await {
+                    // content hashes of received entries not downloaded yet
+                    let mut pending: std::collections::HashSet<iroh_blobs::Hash> = std::collections::HashSet::new();
+                    let mut saw_failed_attempt = false;
+                    let quiet = tokio::time::Duration::from_secs(1);
+                    loop {
+                        // iroh-docs may not report a sync it accepted right after an aborted
+                        // one.  Once entries have arrived with all their content and nothing
+                        // more comes for a moment, the doc has synced.
+                        let next = if saw_failed_attempt && entries_received > 0 && pending.is_empty() {
+                            match tokio::time::timeout(quiet, events.next()).await {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    tracing::info!("entries received and complete, no further events");
+                                    return true;
+                                }
+                            }
+                        } else {
+                            events.next().await
+                        };
+                        let Some(event) = next else { break; };
                         match event {
                             Ok(iroh_docs::engine::LiveEvent::SyncFinished(ev)) => {
                                 tracing::info!("SyncFinished event: {:?}", ev);
                                 // A failed attempt is normal when both peers connect at once
                                 // (one side aborts with AlreadySyncing); wait for one that succeeds.
                                 if ev.result.is_err() {
+                                    saw_failed_attempt = true;
                                     continue;
                                 }
                                 sync_finished = true;
-                                // only content readiness reported after this sync counts
-                                content_ready = false;
-                                if entries_received == 0 {
-                                    // No entries, we're done
+                                if pending.is_empty() {
                                     return true;
                                 }
-                                // Otherwise wait for PendingContentReady
+                                // Otherwise wait for the content to download
                                 continue;
                             }
                             Ok(iroh_docs::engine::LiveEvent::PendingContentReady) => {
                                 tracing::info!("PendingContentReady event - all content downloaded");
                                 content_ready = true;
-                                // If sync finished, we're done
                                 if sync_finished {
                                     return true;
                                 }
@@ -3238,12 +3254,17 @@ pub extern "C" fn iroh_docs_join(
                             }
                             Ok(iroh_docs::engine::LiveEvent::ContentReady { hash }) => {
                                 tracing::info!("ContentReady event: hash={}", hash);
-                                // Individual content piece is ready
-                                // Continue waiting for more or PendingContentReady
+                                pending.remove(&hash);
+                                if sync_finished && pending.is_empty() {
+                                    return true;
+                                }
                                 continue;
                             }
-                            Ok(iroh_docs::engine::LiveEvent::InsertRemote { entry, .. }) => {
+                            Ok(iroh_docs::engine::LiveEvent::InsertRemote { entry, content_status, .. }) => {
                                 entries_received += 1;
+                                if !matches!(content_status, iroh_docs::ContentStatus::Complete) {
+                                    pending.insert(entry.content_hash());
+                                }
                                 tracing::info!("InsertRemote event: key={:?}, total entries={}", 
                                     String::from_utf8_lossy(entry.key()), entries_received);
                                 continue;

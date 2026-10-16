@@ -118,6 +118,11 @@ lib:
 
 module: lib $(MODULE)
 
+# The Rust libraries come only from `lib` (cargo).  Making them its targets means
+# that with make -j the module and examples wait for cargo, instead of linking
+# the previous build's library while cargo is still rebuilding it.
+$(TARGET_DIR)/$(STATIC_LIB) $(TARGET_DIR)/$(DYNAMIC_LIB): lib ;
+
 # On Windows/MSYS2, generate an MSYS-compatible import library from the MinGW-built DLL
 $(TARGET_DIR)/lib$(LIB_NAME)_msys.dll.a: $(TARGET_DIR)/$(LIB_NAME).dll
 	@echo "Generating MSYS-compatible import library..."
@@ -138,43 +143,43 @@ ifneq ($(HAVE_LIBEVENT),yes)
 endif
 
 # Link with static library - order matters: object files, then static lib, then system libs
-echo_server: examples/echo_server.c
+echo_server: examples/echo_server.c $(TARGET_DIR)/$(STATIC_LIB)
 	$(CC) $(CFLAGS) $(LDFLAGS) -I$(INCLUDE_DIR) $(LIBEVENT_CFLAGS) \
 		-o $@ $< \
 		$(TARGET_DIR)/$(STATIC_LIB) \
 		$(LIBEVENT_LIBS) $(SYS_LIBS)
 
-echo_client: examples/echo_client.c
+echo_client: examples/echo_client.c $(TARGET_DIR)/$(STATIC_LIB)
 	$(CC) $(CFLAGS) $(LDFLAGS) -I$(INCLUDE_DIR) $(LIBEVENT_CFLAGS) \
 		-o $@ $< \
 		$(TARGET_DIR)/$(STATIC_LIB) \
 		$(LIBEVENT_LIBS) $(SYS_LIBS)
 
-gossip_chat: examples/gossip_chat.c
+gossip_chat: examples/gossip_chat.c $(TARGET_DIR)/$(STATIC_LIB)
 	$(CC) $(CFLAGS) $(LDFLAGS) -I$(INCLUDE_DIR) $(LIBEVENT_CFLAGS) \
 		-o $@ $< \
 		$(TARGET_DIR)/$(STATIC_LIB) \
 		$(LIBEVENT_LIBS) $(SYS_LIBS)
 
-blob_transfer: examples/blob_transfer.c
+blob_transfer: examples/blob_transfer.c $(TARGET_DIR)/$(STATIC_LIB)
 	$(CC) $(CFLAGS) $(LDFLAGS) -I$(INCLUDE_DIR) $(LIBEVENT_CFLAGS) \
 		-o $@ $< \
 		$(TARGET_DIR)/$(STATIC_LIB) \
 		$(LIBEVENT_LIBS) $(SYS_LIBS)
 
-docs_kv: examples/docs_kv.c
+docs_kv: examples/docs_kv.c $(TARGET_DIR)/$(STATIC_LIB)
 	$(CC) $(CFLAGS) $(LDFLAGS) -I$(INCLUDE_DIR) $(LIBEVENT_CFLAGS) \
 		-o $@ $< \
 		$(TARGET_DIR)/$(STATIC_LIB) \
 		$(LIBEVENT_LIBS) $(SYS_LIBS)
 
-docs_persistent: examples/docs_persistent.c
+docs_persistent: examples/docs_persistent.c $(TARGET_DIR)/$(STATIC_LIB)
 	$(CC) $(CFLAGS) $(LDFLAGS) -I$(INCLUDE_DIR) $(LIBEVENT_CFLAGS) \
 		-o $@ $< \
 		$(TARGET_DIR)/$(STATIC_LIB) \
 		$(LIBEVENT_LIBS) $(SYS_LIBS)
 
-blobs_persistent: examples/blobs_persistent.c
+blobs_persistent: examples/blobs_persistent.c $(TARGET_DIR)/$(STATIC_LIB)
 	$(CC) $(CFLAGS) $(LDFLAGS) -I$(INCLUDE_DIR) $(LIBEVENT_CFLAGS) \
 		-o $@ $< \
 		$(TARGET_DIR)/$(STATIC_LIB) \
