@@ -140,10 +140,15 @@ async function main() {
     var echoResult = await new Promise(function(resolve, reject) {
         clientEp.connect(serverAddr, ALPN, function(conn) {
             conn.openBi(function(stream) {
+                // a stream has no message boundaries: the echo can arrive in
+                // several pieces, so collect it until the server finishes
+                var got = "";
                 stream.on("data", function(buf) {
-                    resolve(rampart.utils.bufferToString(buf));
+                    got += rampart.utils.bufferToString(buf);
                 });
+                stream.on("end", function() { resolve(got); });
                 stream.write(MSG);
+                stream.finish();
             });
         });
     });

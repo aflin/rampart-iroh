@@ -2,7 +2,9 @@
 //! Supports: iroh core, iroh-gossip, iroh-blobs, iroh-docs
 
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int};
+#[cfg(unix)]
+use std::os::raw::c_void;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
@@ -87,7 +89,19 @@ pub struct IrohAsyncHandle {
     result: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     error: Mutex<Option<String>>,
     read_fd: c_int,
+    #[cfg_attr(windows, allow(dead_code))]
     write_fd: c_int,
+    /// Windows: a socket the caller registered with iroh_async_set_notify_socket();
+    /// a byte is sent on it when the operation completes.  The lock is held
+    /// while sending, so once iroh_async_free() clears it no send can follow.
+    #[cfg(windows)]
+    notify_sock: Mutex<Option<usize>>,
+}
+
+#[cfg(windows)]
+#[link(name = "ws2_32")]
+extern "system" {
+    fn send(s: usize, buf: *const c_char, len: c_int, flags: c_int) -> c_int;
 }
 
 unsafe impl Send for IrohAsyncHandle {}
@@ -95,6 +109,7 @@ unsafe impl Sync for IrohAsyncHandle {}
 
 impl IrohAsyncHandle {
     fn new() -> Result<Arc<Self>, IrohError> {
+        #[cfg(unix)]
         let mut fds: [c_int; 2] = [0; 2];
         #[cfg(unix)]
         {
@@ -104,15 +119,17 @@ impl IrohAsyncHandle {
                 libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
-        // On Windows, pipe fds are not used. MinGW CRT fds are incompatible with
-        // MSYS libevent. Instead, the C module polls iroh_async_poll() on a timer.
-        // read_fd/write_fd remain -1 to signal this to the C layer.
+        // On Windows there are no pipe fds (CRT pipes cannot be waited on by
+        // libevent): read_fd/write_fd stay -1 and the caller registers a socket
+        // with iroh_async_set_notify_socket() instead.
         #[cfg(windows)]
-        { fds = [-1, -1]; }
+        let fds: [c_int; 2] = [-1, -1];
         Ok(Arc::new(Self {
             state: Mutex::new(IrohAsyncState::Pending),
             result: Mutex::new(None), error: Mutex::new(None),
             read_fd: fds[0], write_fd: fds[1],
+            #[cfg(windows)]
+            notify_sock: Mutex::new(None),
         }))
     }
     fn complete_with_result<T: Send + 'static>(&self, result: T) {
@@ -128,7 +145,14 @@ impl IrohAsyncHandle {
     fn notify(&self) {
         #[cfg(unix)]
         unsafe { let buf: [u8; 1] = [1]; libc::write(self.write_fd, buf.as_ptr() as *const c_void, 1); }
-        // On Windows, no pipe notification needed — C module polls via timer.
+        #[cfg(windows)]
+        {
+            let g = self.notify_sock.lock();
+            if let Some(s) = *g {
+                // nonblocking socket: if its buffer is full, a wakeup is already pending
+                unsafe { send(s, b"\x01".as_ptr() as *const c_char, 1, 0); }
+            }
+        }
     }
     fn take_result<T: 'static>(&self) -> Option<T> {
         self.result.lock().take().and_then(|b| b.downcast::<T>().ok()).map(|b| *b)
@@ -178,7 +202,33 @@ pub extern "C" fn iroh_async_cancel(handle: *mut IrohAsyncHandle) {
 
 #[no_mangle]
 pub extern "C" fn iroh_async_free(handle: *mut IrohAsyncHandle) {
-    if !handle.is_null() { unsafe { drop(Arc::from_raw(handle)); } }
+    if !handle.is_null() {
+        unsafe {
+            // a task may still hold the handle and complete it later: it must
+            // not send to a socket the caller is about to close
+            #[cfg(windows)]
+            { *(*handle).notify_sock.lock() = None; }
+            drop(Arc::from_raw(handle));
+        }
+    }
+}
+
+/// Windows: send a byte on `sock` (a nonblocking connected socket) when the
+/// operation completes -- at once if it already has.  The socket must stay
+/// open until iroh_async_free(); one socket may serve many handles.  Pass -1
+/// to unregister.  Elsewhere this does nothing: use iroh_async_get_fd().
+#[no_mangle]
+pub extern "C" fn iroh_async_set_notify_socket(handle: *const IrohAsyncHandle, sock: isize) {
+    if handle.is_null() { return; }
+    #[cfg(windows)]
+    unsafe {
+        *(*handle).notify_sock.lock() = if sock < 0 { None } else { Some(sock as usize) };
+        if sock >= 0 && *(*handle).state.lock() != IrohAsyncState::Pending {
+            (*handle).notify();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = sock;
 }
 
 // ============================================================================
@@ -899,9 +949,56 @@ pub extern "C" fn iroh_connection_free(conn: *mut IrohConnection) {
 // Streams
 // ============================================================================
 
-pub struct IrohSendStream(iroh::endpoint::SendStream);
-pub struct IrohRecvStream(iroh::endpoint::RecvStream);
+/// One half of a stream, shared by the C side's handle and every task doing
+/// I/O on it.  Each task holds its own reference, so freeing the C handle
+/// never frees the stream under a running task: it is dropped when the last
+/// holder lets go.  The mutex keeps I/O on one half to one task at a time.
+/// `abort()` (destroy) makes running tasks give up at once.
+struct StreamHalf<T> {
+    io: tokio::sync::Mutex<T>,
+    aborted: std::sync::atomic::AtomicBool,
+    abort_notify: tokio::sync::Notify,
+}
+
+impl<T> StreamHalf<T> {
+    fn new(s: T) -> Arc<Self> {
+        Arc::new(Self {
+            io: tokio::sync::Mutex::new(s),
+            aborted: std::sync::atomic::AtomicBool::new(false),
+            abort_notify: tokio::sync::Notify::new(),
+        })
+    }
+    fn abort(&self) {
+        self.aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.abort_notify.notify_waiters();
+    }
+    /// Resolves once abort() has been called.
+    async fn aborted(&self) {
+        loop {
+            // a Notified future sees notify_waiters() from the moment it is made,
+            // so making it before checking the flag cannot miss an abort
+            let n = self.abort_notify.notified();
+            if self.aborted.load(std::sync::atomic::Ordering::SeqCst) { return; }
+            n.await;
+        }
+    }
+    /// Run f on the stream now if no task is using it, else right after.
+    fn with_io<F>(self: &Arc<Self>, f: F)
+    where F: FnOnce(&mut T) + Send + 'static, T: Send + 'static {
+        if let Ok(mut s) = self.io.try_lock() { f(&mut s); return; }
+        if let Some(rt) = get_runtime() {
+            let me = self.clone();
+            rt.spawn(async move { f(&mut *me.io.lock().await); });
+        }
+    }
+}
+
+pub struct IrohSendStream(Arc<StreamHalf<iroh::endpoint::SendStream>>);
+pub struct IrohRecvStream(Arc<StreamHalf<iroh::endpoint::RecvStream>>);
 struct IrohBiStream { send: IrohSendStream, recv: IrohRecvStream }
+
+impl IrohSendStream { fn new(s: iroh::endpoint::SendStream) -> Self { Self(StreamHalf::new(s)) } }
+impl IrohRecvStream { fn new(s: iroh::endpoint::RecvStream) -> Self { Self(StreamHalf::new(s)) } }
 
 #[no_mangle]
 pub extern "C" fn iroh_connection_open_bi(conn: *const IrohConnection) -> *mut IrohAsyncHandle {
@@ -913,7 +1010,7 @@ pub extern "C" fn iroh_connection_open_bi(conn: *const IrohConnection) -> *mut I
     let conn = unsafe { (*conn).0.clone() };
     runtime.spawn(async move {
         match conn.open_bi().await {
-            Ok((send, recv)) => { handle_clone.complete_with_result(IrohBiStream { send: IrohSendStream(send), recv: IrohRecvStream(recv) }); }
+            Ok((send, recv)) => { handle_clone.complete_with_result(IrohBiStream { send: IrohSendStream::new(send), recv: IrohRecvStream::new(recv) }); }
             Err(e) => { handle_clone.complete_with_error(format!("Failed to open stream: {}", e)); }
         }
     });
@@ -958,7 +1055,7 @@ pub extern "C" fn iroh_connection_accept_bi(conn: *const IrohConnection) -> *mut
     let conn = unsafe { (*conn).0.clone() };
     runtime.spawn(async move {
         match conn.accept_bi().await {
-            Ok((send, recv)) => { handle_clone.complete_with_result(IrohBiStream { send: IrohSendStream(send), recv: IrohRecvStream(recv) }); }
+            Ok((send, recv)) => { handle_clone.complete_with_result(IrohBiStream { send: IrohSendStream::new(send), recv: IrohRecvStream::new(recv) }); }
             Err(e) => { handle_clone.complete_with_error(format!("Failed to accept stream: {}", e)); }
         }
     });
@@ -975,7 +1072,7 @@ pub extern "C" fn iroh_connection_open_uni(conn: *const IrohConnection) -> *mut 
     let conn = unsafe { (*conn).0.clone() };
     runtime.spawn(async move {
         match conn.open_uni().await {
-            Ok(send) => { handle_clone.complete_with_result(IrohSendStream(send)); }
+            Ok(send) => { handle_clone.complete_with_result(IrohSendStream::new(send)); }
             Err(e) => { handle_clone.complete_with_error(format!("Failed to open stream: {}", e)); }
         }
     });
@@ -998,7 +1095,7 @@ pub extern "C" fn iroh_connection_accept_uni(conn: *const IrohConnection) -> *mu
     let conn = unsafe { (*conn).0.clone() };
     runtime.spawn(async move {
         match conn.accept_uni().await {
-            Ok(recv) => { handle_clone.complete_with_result(IrohRecvStream(recv)); }
+            Ok(recv) => { handle_clone.complete_with_result(IrohRecvStream::new(recv)); }
             Err(e) => { handle_clone.complete_with_error(format!("Failed to accept stream: {}", e)); }
         }
     });
@@ -1026,12 +1123,16 @@ pub extern "C" fn iroh_send_stream_write(stream: *mut IrohSendStream, data: *con
     let handle_clone = handle.clone();
     let handle_ptr = Arc::into_raw(handle);
     let data_vec = if len > 0 { unsafe { std::slice::from_raw_parts(data, len).to_vec() } } else { Vec::new() };
-    let stream_ptr = stream as usize;
+    let half = unsafe { (*stream).0.clone() };
     runtime.spawn(async move {
-        let stream = unsafe { &mut (*(stream_ptr as *mut IrohSendStream)).0 };
-        match stream.write_all(&data_vec).await {
-            Ok(()) => { handle_clone.complete_with_result(data_vec.len()); }
-            Err(e) => { handle_clone.complete_with_error(format!("Write failed: {}", e)); }
+        let res = tokio::select! {
+            r = async { half.io.lock().await.write_all(&data_vec).await } => Some(r),
+            _ = half.aborted() => None,
+        };
+        match res {
+            Some(Ok(())) => { handle_clone.complete_with_result(data_vec.len()); }
+            Some(Err(e)) => { handle_clone.complete_with_error(format!("Write failed: {}", e)); }
+            None => { handle_clone.complete_with_error("Write failed: stream destroyed"); }
         }
     });
     handle_ptr as *mut IrohAsyncHandle
@@ -1043,15 +1144,34 @@ pub extern "C" fn iroh_send_stream_write_result(handle: *mut IrohAsyncHandle) ->
     unsafe { (*handle).take_result::<usize>().map(|n| n as isize).unwrap_or(-1) }
 }
 
+/// Finish the stream (graceful end): data already written is still delivered.
+/// If a write is still in progress, the finish follows it.
 #[no_mangle]
 pub extern "C" fn iroh_send_stream_finish(stream: *mut IrohSendStream) -> IrohError {
     if stream.is_null() { return IrohError::InvalidArgument; }
-    match unsafe { &mut (*stream).0 }.finish() {
-        Ok(()) => IrohError::Ok,
-        Err(e) => { set_last_error(format!("Finish failed: {}", e)); IrohError::StreamError }
+    let half = unsafe { &(*stream).0 };
+    if let Ok(mut s) = half.io.try_lock() {
+        return match s.finish() {
+            Ok(()) => IrohError::Ok,
+            Err(e) => { set_last_error(format!("Finish failed: {}", e)); IrohError::StreamError }
+        };
     }
+    half.with_io(|s| { let _ = s.finish(); });
+    IrohError::Ok
 }
 
+/// Abort the send side (destroy): running writes stop at once, buffered data
+/// is dropped and the peer's reads fail with a reset carrying error_code.
+#[no_mangle]
+pub extern "C" fn iroh_send_stream_reset(stream: *mut IrohSendStream, error_code: u32) {
+    if stream.is_null() { return; }
+    let half = unsafe { &(*stream).0 };
+    half.abort();
+    half.with_io(move |s| { let _ = s.reset(error_code.into()); });
+}
+
+/// Release the C side's reference.  A write still in progress completes
+/// first; the stream is then dropped, which finishes it gracefully.
 #[no_mangle]
 pub extern "C" fn iroh_send_stream_free(stream: *mut IrohSendStream) {
     if !stream.is_null() { unsafe { drop(Box::from_raw(stream)); } }
@@ -1064,14 +1184,18 @@ pub extern "C" fn iroh_recv_stream_read(stream: *mut IrohRecvStream, max_len: us
     let handle = match IrohAsyncHandle::new() { Ok(h) => h, Err(_) => { set_last_error("Failed to create async handle"); return ptr::null_mut(); } };
     let handle_clone = handle.clone();
     let handle_ptr = Arc::into_raw(handle);
-    let stream_ptr = stream as usize;
+    let half = unsafe { (*stream).0.clone() };
     runtime.spawn(async move {
-        let stream = unsafe { &mut (*(stream_ptr as *mut IrohRecvStream)).0 };
         let mut buf = vec![0u8; max_len];
-        match stream.read(&mut buf).await {
-            Ok(Some(n)) => { buf.truncate(n); handle_clone.complete_with_result((buf, false)); }
-            Ok(None) => { handle_clone.complete_with_result((Vec::<u8>::new(), true)); }
-            Err(e) => { handle_clone.complete_with_error(format!("Read failed: {}", e)); }
+        let res = tokio::select! {
+            r = async { half.io.lock().await.read(&mut buf).await } => Some(r),
+            _ = half.aborted() => None,
+        };
+        match res {
+            Some(Ok(Some(n))) => { buf.truncate(n); handle_clone.complete_with_result((buf, false)); }
+            Some(Ok(None)) => { handle_clone.complete_with_result((Vec::<u8>::new(), true)); }
+            Some(Err(e)) => { handle_clone.complete_with_error(format!("Read failed: {}", e)); }
+            None => { handle_clone.complete_with_error("Read failed: stream destroyed"); }
         }
     });
     handle_ptr as *mut IrohAsyncHandle
@@ -1084,12 +1208,16 @@ pub extern "C" fn iroh_recv_stream_read_to_end(stream: *mut IrohRecvStream, max_
     let handle = match IrohAsyncHandle::new() { Ok(h) => h, Err(_) => { set_last_error("Failed to create async handle"); return ptr::null_mut(); } };
     let handle_clone = handle.clone();
     let handle_ptr = Arc::into_raw(handle);
-    let stream_ptr = stream as usize;
+    let half = unsafe { (*stream).0.clone() };
     runtime.spawn(async move {
-        let stream = unsafe { &mut (*(stream_ptr as *mut IrohRecvStream)).0 };
-        match stream.read_to_end(max_len).await {
-            Ok(data) => { handle_clone.complete_with_result((data.to_vec(), true)); }
-            Err(e) => { handle_clone.complete_with_error(format!("Read failed: {}", e)); }
+        let res = tokio::select! {
+            r = async { half.io.lock().await.read_to_end(max_len).await } => Some(r),
+            _ = half.aborted() => None,
+        };
+        match res {
+            Some(Ok(data)) => { handle_clone.complete_with_result((data.to_vec(), true)); }
+            Some(Err(e)) => { handle_clone.complete_with_error(format!("Read failed: {}", e)); }
+            None => { handle_clone.complete_with_error("Read failed: stream destroyed"); }
         }
     });
     handle_ptr as *mut IrohAsyncHandle
@@ -1115,9 +1243,27 @@ pub extern "C" fn iroh_bytes_free(data: *mut u8, len: usize) {
     if !data.is_null() && len > 0 { unsafe { let _ = Vec::from_raw_parts(data, len, len); } }
 }
 
+/// Abort the receive side (destroy): running reads stop at once, unread data
+/// is discarded and the peer is told to stop sending (STOP_SENDING error_code).
+#[no_mangle]
+pub extern "C" fn iroh_recv_stream_stop(stream: *mut IrohRecvStream, error_code: u32) {
+    if stream.is_null() { return; }
+    let half = unsafe { &(*stream).0 };
+    half.abort();
+    half.with_io(move |s| { let _ = s.stop(error_code.into()); });
+}
+
+/// Release the C side's reference.  Nothing more will be read, so a read in
+/// progress is stopped; the stream is dropped once it has let go (dropping
+/// an unfinished RecvStream tells the peer to stop sending).
 #[no_mangle]
 pub extern "C" fn iroh_recv_stream_free(stream: *mut IrohRecvStream) {
-    if !stream.is_null() { unsafe { drop(Box::from_raw(stream)); } }
+    if !stream.is_null() {
+        unsafe {
+            (*stream).0.abort();
+            drop(Box::from_raw(stream));
+        }
+    }
 }
 
 // ============================================================================

@@ -119,6 +119,18 @@ RPIROH {
     RPIROH_ASYNC       **pending_ops;
     uint16_t            npending;
     uint16_t            pending_alloc;
+
+    /* stream only: writes made while one is in flight, sent in order.
+       Only one write may be in flight: each runs as its own Rust task on
+       the one SendStream, so concurrent ones could interleave or reorder. */
+    struct iroh_wbuf_s *wq_head;
+    struct iroh_wbuf_s *wq_tail;
+};
+
+struct iroh_wbuf_s {
+    struct iroh_wbuf_s *next;
+    size_t              len;
+    uint8_t             data[];
 };
 
 RPIROH_ASYNC {
@@ -127,6 +139,9 @@ RPIROH_ASYNC {
     iroh_op_type        op_type;
     struct event       *ev;
     void               *aux;
+#ifdef _WIN32
+    struct iroh_wake_s *wake;   /* the thread's completion socket; see iroh_wake_get() */
+#endif
 };
 
 #define RPIROH_FLAG_CLOSED          0x0001
@@ -193,6 +208,7 @@ static void push_new_connection(duk_context *ctx, RPIROH *parent, IrohConnection
 static void push_new_stream(duk_context *ctx, RPIROH *parent, IrohSendStream *send, IrohRecvStream *recv);
 static RPIROH_ASYNC *iroh_start_async(RPIROH *ictx, IrohAsyncHandle *handle, iroh_op_type op, void *aux);
 static void iroh_do_finish(RPIROH *ictx);
+static void iroh_wq_free(RPIROH *ictx);
 static char *iroh_close_blocking(duk_context *ctx, RPIROH *ictx, int fire_err);
 
 /* ======================================================================
@@ -544,19 +560,137 @@ static void iroh_remove_pending(RPIROH *ictx, RPIROH_ASYNC *aop)
     }
 }
 
+#ifdef _WIN32
+/* Native Windows: libevent can wait only on sockets, and iroh_async_get_fd()
+   has no pipe fd to give.  Each rampart thread that runs iroh ops gets one
+   connected socket pair (compat pipe2(), nonblocking); every handle is
+   registered with iroh_async_set_notify_socket() and Rust sends a byte on
+   the write end when it completes.  One persistent event on the read end
+   exists only while the thread has ops pending -- so, as on POSIX, pending
+   ops keep the loop running and nothing outlives the event base.  When it
+   fires, the completed ops' own events (made with no fd) are activated, and
+   iroh_async_cb() runs for them just as for a readable pipe elsewhere. */
+typedef struct iroh_wake_s {
+    struct event_base   *base;
+    int                  fds[2];    /* [0] read, [1] written by Rust */
+    struct event        *ev;        /* while nops > 0 */
+    RPIROH_ASYNC       **ops;
+    int                  nops;
+    int                  aops;
+    struct iroh_wake_s  *next;
+} iroh_wake;
+
+static iroh_wake *iroh_wakes = NULL;
+static pthread_mutex_t iroh_wake_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* thread finalizer: the base is already freed and nops is 0 (every iroh
+   object was finalized with the thread's heap), so only the sockets remain.
+   rampart frees w itself after this returns. */
+static void iroh_wake_fin(void *arg)
+{
+    iroh_wake *w = (iroh_wake *)arg, **pp;
+
+    pthread_mutex_lock(&iroh_wake_lock);
+    for (pp = &iroh_wakes; *pp; pp = &(*pp)->next)
+        if (*pp == w) { *pp = w->next; break; }
+    pthread_mutex_unlock(&iroh_wake_lock);
+    close(w->fds[0]);
+    close(w->fds[1]);
+    free(w->ops);
+}
+
+/* the wake for base, made on first use by the thread that owns it */
+static iroh_wake *iroh_wake_get(struct event_base *base)
+{
+    iroh_wake *w;
+    RPTHR *thr;
+
+    pthread_mutex_lock(&iroh_wake_lock);
+    for (w = iroh_wakes; w; w = w->next)
+        if (w->base == base) break;
+    pthread_mutex_unlock(&iroh_wake_lock);
+    if (w) return w;
+
+    thr = get_current_thread();
+    if (!thr || thr->base != base) return NULL;
+    w = calloc(1, sizeof(*w));
+    if (!w) return NULL;
+    if (pipe2(w->fds, O_NONBLOCK) != 0) { free(w); return NULL; }
+    w->base = base;
+    set_thread_fin_cb(thr, iroh_wake_fin, w);
+    pthread_mutex_lock(&iroh_wake_lock);
+    w->next = iroh_wakes;
+    iroh_wakes = w;
+    pthread_mutex_unlock(&iroh_wake_lock);
+    return w;
+}
+
+static void iroh_wake_cb(evutil_socket_t fd, short events, void *arg)
+{
+    iroh_wake *w = (iroh_wake *)arg;
+    char buf[256];
+    int i;
+    (void)fd; (void)events;
+
+    /* drain first: a handle completing after this sends a new byte */
+    while (read(w->fds[0], buf, sizeof(buf)) > 0) ;
+    for (i = 0; i < w->nops; i++)
+        if (iroh_async_poll(w->ops[i]->handle) != IROH_ASYNC_PENDING)
+            event_active(w->ops[i]->ev, EV_READ, 1);
+}
+
+static int iroh_wake_add(iroh_wake *w, RPIROH_ASYNC *aop)
+{
+    if (!w->ev) {
+        w->ev = event_new(w->base, (evutil_socket_t)w->fds[0], EV_READ | EV_PERSIST, iroh_wake_cb, w);
+        if (!w->ev || event_add(w->ev, NULL) != 0) {
+            if (w->ev) event_free(w->ev);
+            w->ev = NULL;
+            return -1;
+        }
+    }
+    if (w->nops >= w->aops) {
+        w->aops = w->aops ? w->aops * 2 : 16;
+        REMALLOC(w->ops, w->aops * sizeof(RPIROH_ASYNC *));
+    }
+    w->ops[w->nops++] = aop;
+    aop->wake = w;
+    iroh_async_set_notify_socket(aop->handle, (intptr_t)w->fds[1]);
+    return 0;
+}
+
+/* call before the handle is freed */
+static void iroh_wake_remove(RPIROH_ASYNC *aop)
+{
+    iroh_wake *w = aop->wake;
+    int i;
+
+    if (!w) return;
+    aop->wake = NULL;
+    for (i = 0; i < w->nops; i++) {
+        if (w->ops[i] == aop) {
+            w->ops[i] = w->ops[--w->nops];
+            break;
+        }
+    }
+    if (!w->nops && w->ev) {
+        event_free(w->ev);
+        w->ev = NULL;
+    }
+}
+#endif /* _WIN32 */
+
 static void iroh_free_async_op(RPIROH_ASYNC *aop)
 {
     if (!aop) return;
     iroh_remove_pending(aop->ictx, aop);
+#ifdef _WIN32
+    iroh_wake_remove(aop);
+#endif
     if (aop->ev) { event_del(aop->ev); event_free(aop->ev); }
     if (aop->handle) iroh_async_free(aop->handle);
     free(aop);
 }
-
-/* On Windows, poll interval for async operations (no pipe fd available) */
-#ifdef __CYGWIN__
-static const struct timeval iroh_poll_tv = {0, 1000}; /* 1ms */
-#endif
 
 static void iroh_async_cb(evutil_socket_t fd, short events, void *arg)
 {
@@ -566,8 +700,8 @@ static void iroh_async_cb(evutil_socket_t fd, short events, void *arg)
 
     state = iroh_async_poll(aop->handle);
     if (state == IROH_ASYNC_PENDING) {
-#ifdef __CYGWIN__
-        event_add(aop->ev, &iroh_poll_tv);
+#ifdef _WIN32
+        /* activated by iroh_wake_cb() once it completes */
 #else
         event_add(aop->ev, NULL);
 #endif
@@ -587,7 +721,7 @@ static RPIROH_ASYNC *iroh_start_async(RPIROH *ictx, IrohAsyncHandle *handle,
     if (!handle) return NULL;
 
     fd = iroh_async_get_fd(handle);
-#ifndef __CYGWIN__
+#ifndef _WIN32
     if (fd < 0) {
         iroh_async_free(handle);
         return NULL;
@@ -600,10 +734,10 @@ static RPIROH_ASYNC *iroh_start_async(RPIROH *ictx, IrohAsyncHandle *handle,
     aop->op_type = op;
     aop->aux = aux;
 
-#ifdef __CYGWIN__
-    /* MinGW pipe fds are incompatible with MSYS/Cygwin libevent.
-       Use a timer event to poll iroh_async_poll() instead. */
-    aop->ev = evtimer_new(ictx->base, iroh_async_cb, aop);
+#ifdef _WIN32
+    (void)fd;
+    /* no fd: only ever activated, by iroh_wake_cb() */
+    aop->ev = event_new(ictx->base, -1, 0, iroh_async_cb, aop);
 #else
     aop->ev = event_new(ictx->base, fd, EV_READ, iroh_async_cb, aop);
 #endif
@@ -614,8 +748,16 @@ static RPIROH_ASYNC *iroh_start_async(RPIROH *ictx, IrohAsyncHandle *handle,
         return NULL;
     }
 
-#ifdef __CYGWIN__
-    event_add(aop->ev, &iroh_poll_tv);
+#ifdef _WIN32
+    {
+        iroh_wake *w = iroh_wake_get(ictx->base);
+        if (!w || iroh_wake_add(w, aop) != 0) {
+            event_free(aop->ev);
+            iroh_async_free(handle);
+            free(aop);
+            return NULL;
+        }
+    }
 #else
     event_add(aop->ev, NULL);
 #endif
@@ -635,6 +777,9 @@ static void iroh_cancel_pending(RPIROH *ictx)
     int i;
     for (i = 0; i < ictx->npending; i++) {
         RPIROH_ASYNC *aop = ictx->pending_ops[i];
+#ifdef _WIN32
+        iroh_wake_remove(aop);
+#endif
         if (aop->ev) { event_del(aop->ev); event_free(aop->ev); }
         if (aop->handle) { iroh_async_cancel(aop->handle); iroh_async_free(aop->handle); }
         free(aop);
@@ -993,6 +1138,7 @@ static void iroh_cleanup(duk_context *ctx, RPIROH *ictx, int docb)
             if (ictx->conn) { iroh_connection_free(ictx->conn); ictx->conn = NULL; }
             break;
         case IROH_OBJ_STREAM:
+            iroh_wq_free(ictx);
             if (ictx->send) { iroh_send_stream_free(ictx->send); ictx->send = NULL; }
             if (ictx->recv) { iroh_recv_stream_free(ictx->recv); ictx->recv = NULL; }
             break;
@@ -1575,6 +1721,29 @@ static void iroh_on_stream_data(RPIROH_ASYNC *aop, IrohAsyncState state)
     }
 }
 
+static void iroh_wq_free(RPIROH *ictx)
+{
+    struct iroh_wbuf_s *b, *next;
+    for (b = ictx->wq_head; b; b = next) {
+        next = b->next;
+        free(b);
+    }
+    ictx->wq_head = ictx->wq_tail = NULL;
+}
+
+/* Hand one write to Rust; RPIROH_FLAG_WRITING is set while it is in flight. */
+static int iroh_stream_start_write(RPIROH *ictx, const uint8_t *data, size_t len)
+{
+    IrohAsyncHandle *h = iroh_send_stream_write(ictx->send, data, len);
+    if (!h) return -1;
+    ictx->flags |= RPIROH_FLAG_WRITING;
+    if (!iroh_start_async(ictx, h, IROH_OP_STREAM_WRITE, NULL)) {
+        ictx->flags &= ~RPIROH_FLAG_WRITING;
+        return -1;
+    }
+    return 0;
+}
+
 static void iroh_on_stream_written(RPIROH_ASYNC *aop, IrohAsyncState state)
 {
     RPIROH *ictx = aop->ictx;
@@ -1585,16 +1754,38 @@ static void iroh_on_stream_written(RPIROH_ASYNC *aop, IrohAsyncState state)
     if (state != IROH_ASYNC_READY) {
         err_msg = iroh_async_get_error(aop->handle);
         iroh_free_async_op(aop);
+        /* the queued writes and a deferred finish go with it */
+        iroh_wq_free(ictx);
+        ictx->flags &= ~RPIROH_FLAG_FINISH_PENDING;
         iroh_fire_error(ictx, err_msg ? err_msg : "stream write failed");
         if (err_msg) iroh_string_free(err_msg);
         return;
     }
 
     iroh_free_async_op(aop);
+
+    /* next queued write, in order */
+    if (ictx->wq_head && ictx->send) {
+        struct iroh_wbuf_s *b = ictx->wq_head;
+        int r;
+
+        ictx->wq_head = b->next;
+        if (!ictx->wq_head) ictx->wq_tail = NULL;
+        r = iroh_stream_start_write(ictx, b->data, b->len); /* Rust copies the data */
+        free(b);
+        if (r == 0) return;
+        iroh_wq_free(ictx);
+        ictx->flags &= ~RPIROH_FLAG_FINISH_PENDING;
+        iroh_fire_error(ictx, "stream write failed to start");
+        return;
+    }
+
+    /* everything written */
     iroh_fire_event(ictx, "drain");
 
-    /* Handle deferred finish */
-    if (ictx->flags & RPIROH_FLAG_FINISH_PENDING) {
+    /* deferred finish -- unless a "drain" handler wrote more, in which case
+       it waits for that to complete as well */
+    if ((ictx->flags & RPIROH_FLAG_FINISH_PENDING) && !(ictx->flags & RPIROH_FLAG_WRITING)) {
         ictx->flags &= ~RPIROH_FLAG_FINISH_PENDING;
         iroh_do_finish(ictx);
     }
@@ -2545,6 +2736,9 @@ static duk_ret_t duk_rp_iroh_ep_close(duk_context *ctx)
     /* Cancel pending ops */
     for (i = ictx->npending - 1; i >= 0; i--) {
         RPIROH_ASYNC *aop = ictx->pending_ops[i];
+#ifdef _WIN32
+        iroh_wake_remove(aop);
+#endif
         if (aop->ev) { event_del(aop->ev); event_free(aop->ev); aop->ev = NULL; }
         if (aop->handle) { iroh_async_cancel(aop->handle); iroh_async_free(aop->handle); aop->handle = NULL; }
         free(aop);
@@ -2684,11 +2878,10 @@ static duk_ret_t duk_rp_iroh_stream_write(duk_context *ctx)
 {
     const uint8_t *data;
     duk_size_t len;
-    IrohAsyncHandle *h;
 
     GET_ICTX(ctx, ictx, "stream.write: not initialized");
     if (!ictx->send) RP_THROW(ctx, "stream.write: no send stream");
-    if (ictx->flags & RPIROH_FLAG_FINISHED)
+    if (ictx->flags & (RPIROH_FLAG_FINISHED | RPIROH_FLAG_FINISH_PENDING))
         RP_THROW(ctx, "stream.write: stream already finished");
 
     if (duk_is_string(ctx, 0)) {
@@ -2700,11 +2893,19 @@ static duk_ret_t duk_rp_iroh_stream_write(duk_context *ctx)
         return 0;
     }
 
-    h = iroh_send_stream_write(ictx->send, data, (size_t)len);
-    if (!h) RP_THROW(ctx, "stream.write: failed to start write");
-
-    ictx->flags |= RPIROH_FLAG_WRITING;
-    iroh_start_async(ictx, h, IROH_OP_STREAM_WRITE, NULL);
+    if (ictx->flags & RPIROH_FLAG_WRITING) {
+        /* one write in flight at a time: queue a copy, sent when it completes */
+        struct iroh_wbuf_s *b = malloc(sizeof(*b) + (size_t)len);
+        if (!b) RP_THROW(ctx, "stream.write: out of memory");
+        b->next = NULL;
+        b->len = (size_t)len;
+        if (len) memcpy(b->data, data, (size_t)len);
+        if (ictx->wq_tail) ictx->wq_tail->next = b;
+        else ictx->wq_head = b;
+        ictx->wq_tail = b;
+    } else if (iroh_stream_start_write(ictx, data, (size_t)len) != 0) {
+        RP_THROW(ctx, "stream.write: failed to start write");
+    }
 
     duk_push_this(ctx);
     return 1;
@@ -2741,6 +2942,11 @@ static duk_ret_t duk_rp_iroh_stream_finish(duk_context *ctx)
 static duk_ret_t duk_rp_iroh_stream_destroy(duk_context *ctx)
 {
     GET_ICTX(ctx, ictx, "stream.destroy: not initialized");
+    /* abort, unlike finish(): pending reads/writes stop now, queued and
+       buffered data is dropped, and the peer sees the stream reset (its
+       reads fail) and is told to stop sending */
+    if (ictx->send) iroh_send_stream_reset(ictx->send, 0);
+    if (ictx->recv) iroh_recv_stream_stop(ictx->recv, 0);
     iroh_cleanup(ctx, ictx, WITH_CALLBACKS);
     return 0;
 }

@@ -225,6 +225,137 @@ function runEchoTest(callback) {
 }
 
 /* ================================================================
+   Test 3b: many writes in one tick, then finish() -- the writes go
+   out whole and in order, and finish() waits for all of them
+   ================================================================ */
+
+var MW_ALPN = "iroh-test-multiwrite/1";
+var MW_CHUNKS = 40, MW_CHUNKLEN = 16384;
+
+function mwChunk(j) {
+    var s = sprintf("[%04d]", j);
+    while (s.length < MW_CHUNKLEN) s += s;
+    return s.substring(0, MW_CHUNKLEN);
+}
+
+function runMultiWriteTest(callback) {
+    var expected = "", done = false, j;
+    for (j = 0; j < MW_CHUNKS; j++) expected += mwChunk(j);
+
+    var server = new iroh.Endpoint({alpn: MW_ALPN});
+    server.on("online", function() {
+        var serverAddr = this.address;
+
+        /* server: collect everything, then echo it back as many writes + finish */
+        server.on("connection", function(conn) {
+            conn.on("stream", function(stream) {
+                var parts = [];
+                stream.on("data", function(buf) { parts.push(sprintf("%s", buf)); });
+                stream.on("end", function() {
+                    var all = parts.join(""), k;
+                    for (k = 0; k < all.length; k += MW_CHUNKLEN)
+                        stream.write(all.substring(k, k + MW_CHUNKLEN));
+                    stream.finish();
+                });
+            });
+        });
+
+        var client = new iroh.Endpoint();
+        client.on("online", function() {
+            this.connect(serverAddr, MW_ALPN, function(conn) {
+                conn.openBi(function(stream) {
+                    var got = [], drains = 0, threw = false;
+                    stream.on("drain", function() { drains++; });
+                    stream.on("data", function(buf) { got.push(sprintf("%s", buf)); });
+                    stream.on("end", function() {
+                        var all = got.join("");
+                        done = true;
+                        testFeature("multiwrite - all bytes echoed", all.length === expected.length);
+                        testFeature("multiwrite - data in order", all === expected);
+                        testFeature("multiwrite - one drain when the queue emptied", drains === 1);
+                        testFeature("multiwrite - write after finish throws", threw);
+                        server.close();
+                        client.close();
+                        setTimeout(callback, 1000);
+                    });
+                    for (var j = 0; j < MW_CHUNKS; j++) stream.write(mwChunk(j));
+                    stream.finish();
+                    try { stream.write("too late"); } catch (e) { threw = true; }
+                });
+            });
+        });
+    });
+
+    setTimeout(function() {
+        if (!done) testFeature("multiwrite test (timeout)", false);
+    }, 30000);
+}
+
+/* ================================================================
+   Test 3c: destroy() while a write is stalled and a read is pending --
+   no crash, and the peer sees an abort (reset), not a normal end
+   ================================================================ */
+
+var DS_ALPN = "iroh-test-destroy/1";
+var DS_TOTAL = 16 * 1024 * 1024;
+
+function runDestroyTest(callback) {
+    var done = false, srvBytes = 0, srvError = "", srvEnd = false, cliClosed = false;
+    var big = "x";
+    while (big.length < DS_TOTAL) big += big;
+
+    var server = new iroh.Endpoint({alpn: DS_ALPN});
+    server.on("online", function() {
+        var serverAddr = this.address;
+
+        server.on("connection", function(conn) {
+            conn.on("stream", function(stream) {
+                stream.on("error", function(e) { srvError = String(e); });
+                stream.on("end", function() { srvEnd = true; });
+                /* don't read for a while: flow control stalls the client's write */
+                setTimeout(function() {
+                    stream.on("data", function(buf) { srvBytes += buf.length; });
+                }, 1500);
+            });
+        });
+
+        var client = new iroh.Endpoint();
+        client.on("online", function() {
+            this.connect(serverAddr, DS_ALPN, function(conn) {
+                conn.openBi(function(stream) {
+                    stream.on("data", function() {});       /* a read is pending */
+                    stream.on("error", function() {});
+                    stream.on("close", function() { cliClosed = true; });
+                    stream.write(big);                      /* stalls on flow control */
+                    stream.write("queued behind it");
+                    setTimeout(function() {
+                        stream.destroy();
+                        /* let the reset arrive and the aborted Rust tasks unwind */
+                        setTimeout(function() {
+                            done = true;
+                            testFeature("destroy - stream closed", cliClosed);
+                            testFeature("destroy - peer saw a reset", /reset/i.test(srvError));
+                            testFeature("destroy - peer did not get all the data", srvBytes < DS_TOTAL);
+                            testFeature("destroy - write after destroy throws", function() {
+                                try { stream.write("x"); } catch (e) { return true; }
+                                return false;
+                            });
+                            server.close();
+                            client.close();
+                            setTimeout(callback, 1000);
+                        }, 3000);
+                    }, 500);
+                });
+            });
+        });
+    });
+
+    setTimeout(function() {
+        if (!done) testFeature("destroy test (timeout)", false);
+    }, 30000);
+}
+
+/* ================================================================
    Test 4: Gossip (two nodes exchange messages)
    ================================================================ */
 
@@ -601,6 +732,8 @@ function allDone() {
 runCloseTest(function() {
     runSecretKeyTest(function() {
     runEchoTest(function() {
+    runMultiWriteTest(function() {
+    runDestroyTest(function() {
         runGossipTest(function() {
             runBlobsTest(function() {
                 runDocsTest(function() {
@@ -610,6 +743,8 @@ runCloseTest(function() {
                 });
             });
         });
+    });
+    });
     });
     });
 });

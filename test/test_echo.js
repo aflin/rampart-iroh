@@ -32,7 +32,7 @@ server.on("connection", function(conn) {
         console.log("Server: got stream");
 
         stream.on("data", function(buf) {
-            console.log("Server received:", buf);
+            console.log("Server received:", rampart.utils.bufferToString(buf));
             stream.write(buf);
         });
 
@@ -64,16 +64,23 @@ function startClient() {
             conn.openBi(function(stream) {
                 console.log("Client: stream opened");
 
-                stream.on("data", function(buf) {
-                    console.log("Client received echo:", buf);
+                // a stream has no message boundaries: the echo can arrive in
+                // several pieces, so collect it until the server finishes
+                var echoed = "";
 
-                    if (buf === TEST_MESSAGE) {
+                stream.on("data", function(buf) {
+                    console.log("Client received echo:", rampart.utils.bufferToString(buf));
+                    echoed += rampart.utils.bufferToString(buf);
+                });
+
+                stream.on("end", function() {
+                    if (echoed === TEST_MESSAGE) {
                         console.log("\n=== ECHO TEST PASSED ===");
                         testPassed = true;
                     } else {
                         console.log("\n=== ECHO TEST FAILED ===");
                         console.log("Expected:", TEST_MESSAGE);
-                        console.log("Got:", buf);
+                        console.log("Got:", echoed);
                     }
 
                     // Clean shutdown

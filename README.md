@@ -234,9 +234,13 @@ Write data to the stream.
 
 - **data** (String or Buffer) -- The data to write.
 
-Returns `this` for chaining. It is safe to call `finish()` immediately after
-`write()` in the same tick -- the finish is automatically deferred until
-the write completes.
+Returns `this` for chaining. Writes are sent in order, one at a time:
+calling `write()` while an earlier write is still in progress queues a copy
+of the data. It is safe to call `finish()` immediately after any number of
+`write()` calls in the same tick -- the finish is automatically deferred
+until every queued write has completed. Calling `write()` after `finish()`
+throws. If a write fails, an `"error"` event fires and the writes still
+queued are discarded.
 
 #### stream.finish()
 
@@ -245,7 +249,11 @@ Signal that no more data will be written. The remote side will receive an
 
 #### stream.destroy()
 
-Immediately tear down the stream without a graceful shutdown.
+Immediately tear down the stream without a graceful shutdown. Unlike
+`finish()`, pending and queued writes are abandoned and unread data is
+discarded: the stream is reset, so the remote side gets an `"error"` event
+(followed by `"end"`) instead of a normal end of data, and it is told to stop
+sending. The stream then fires `"close"`.
 
 ### Events
 
@@ -253,6 +261,7 @@ Immediately tear down the stream without a graceful shutdown.
 |-----------|--------------------|-------------|
 | `"data"`  | `data`             | Data received (Buffer). Registering this event starts the read loop. |
 | `"end"`   | *(none)*           | The remote side has finished writing. |
+| `"drain"` | *(none)*           | Every write made so far has completed (the write queue is empty). |
 | `"close"` | *(none)*           | Stream is fully closed. |
 | `"error"` | `errorMessage`     | A stream error occurred. |
 

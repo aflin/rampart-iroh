@@ -92,6 +92,15 @@ extern "C"
     /** Free an async handle. */
     void iroh_async_free(IrohAsyncHandle *handle);
 
+    /**
+     * Windows only (a no-op elsewhere): iroh_async_get_fd() returns -1 there,
+     * since CRT pipe fds cannot be waited on by libevent.  Instead register a
+     * nonblocking connected socket; a byte is sent on it when the operation
+     * completes (at once if it already has).  One socket may serve many
+     * handles; keep it open until each is freed.  -1 unregisters.
+     */
+    void iroh_async_set_notify_socket(const IrohAsyncHandle *handle, intptr_t sock);
+
     /* ========================================================================
      * Initialization
      * ======================================================================== */
@@ -402,10 +411,17 @@ extern "C"
     /** Get the number of bytes written. Returns -1 on error. */
     ssize_t iroh_send_stream_write_result(IrohAsyncHandle *handle);
 
-    /** Finish the send stream (signal end of data). */
+    /** Finish the send stream (signal end of data); data already written is
+     *  still delivered.  If a write is in progress, the finish follows it. */
     IrohError iroh_send_stream_finish(IrohSendStream *stream);
 
-    /** Free a send stream. */
+    /** Abort the send stream: writes in progress fail at once ("stream
+     *  destroyed"), buffered data is dropped, and the peer's reads fail with
+     *  a reset carrying error_code.  Still call iroh_send_stream_free(). */
+    void iroh_send_stream_reset(IrohSendStream *stream, uint32_t error_code);
+
+    /** Free a send stream.  A write still in progress completes first, then
+     *  the stream is finished gracefully. */
     void iroh_send_stream_free(IrohSendStream *stream);
 
     /** Read data from a receive stream asynchronously. */
@@ -420,7 +436,12 @@ extern "C"
     /** Free bytes returned by read operations. */
     void iroh_bytes_free(uint8_t *data, size_t len);
 
-    /** Free a receive stream. */
+    /** Abort the receive stream: reads in progress fail at once ("stream
+     *  destroyed"), unread data is discarded, and the peer is told to stop
+     *  sending (STOP_SENDING with error_code).  Still call iroh_recv_stream_free(). */
+    void iroh_recv_stream_stop(IrohRecvStream *stream, uint32_t error_code);
+
+    /** Free a receive stream.  A read in progress is stopped. */
     void iroh_recv_stream_free(IrohRecvStream *stream);
 
     /* ========================================================================

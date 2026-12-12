@@ -1,0 +1,4 @@
+; Exports of rampart-iroh.so on Windows: only the entry point rampart looks
+; up.  (The Rust staticlib's #[no_mangle] functions are internal to the module.)
+EXPORTS
+    duk_open_module

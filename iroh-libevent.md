@@ -55,6 +55,20 @@ sudo make install
 make install PREFIX=$HOME/.local
 ```
 
+### Windows
+
+The rampart-iroh module is built natively with llvm-mingw (clang, UCRT) and
+Rust's `x86_64-pc-windows-gnullvm` toolchain, with CMake and Ninja (see the
+header of `CMakeLists.txt`):
+
+```bat
+cmake -S . -B build-win -G Ninja -DRP_PATH=C:/path/to/rampart
+cmake --build build-win
+cmake --install build-win
+```
+
+The C examples are not built on Windows.
+
 ## Usage
 
 ### Basic Pattern
@@ -275,6 +289,11 @@ void iroh_async_cancel(IrohAsyncHandle *handle);
 
 // Free an async handle
 void iroh_async_free(IrohAsyncHandle *handle);
+
+// Windows only (a no-op elsewhere; iroh_async_get_fd() returns -1 there):
+// a byte is sent on this nonblocking connected socket when the operation
+// completes.  One socket may serve many handles.
+void iroh_async_set_notify_socket(const IrohAsyncHandle *handle, intptr_t sock);
 ```
 
 ### Key Management
@@ -446,7 +465,14 @@ IrohAsyncHandle *iroh_recv_stream_read(IrohRecvStream *stream, size_t max_len);
 IrohAsyncHandle *iroh_recv_stream_read_to_end(IrohRecvStream *stream, size_t max_len);
 IrohReadResult iroh_recv_stream_read_result(IrohAsyncHandle *handle);
 
-// Free streams
+// Abort streams (still free them afterwards): pending writes/reads fail at
+// once, the peer sees a reset (send side) or STOP_SENDING (receive side)
+void iroh_send_stream_reset(IrohSendStream *stream, uint32_t error_code);
+void iroh_recv_stream_stop(IrohRecvStream *stream, uint32_t error_code);
+
+// Free streams.  Safe while a read or write is pending: the stream lives
+// until that operation lets go.  A pending write completes and the send
+// side is then finished gracefully; a pending read is stopped.
 void iroh_send_stream_free(IrohSendStream *stream);
 void iroh_recv_stream_free(IrohRecvStream *stream);
 
