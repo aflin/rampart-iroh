@@ -108,6 +108,9 @@ RPIROH {
     RPIROH             *open_prev;
     pid_t               pid;
     int                 on_open_list;
+    RPIROH             *child_next;      /* iroh_child_list: open connections and streams */
+    RPIROH             *child_prev;
+    int                 on_child_list;
 
     /* endpoint only: the Blobs/Gossip/Docs served by its one router */
     RPIROH             *protos[3];      /* indexed by IROH_PROTO_* */
@@ -182,6 +185,13 @@ static int rp_iroh_is_init = 0;
 
 static RPIROH *iroh_open_list = NULL;
 static pthread_mutex_t iroh_open_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Every open connection and stream.  Each holds a reference into iroh (a
+   connection keeps its endpoint's sockets open) and is protected from garbage
+   collection until it is cleaned up, so whatever was opened on an endpoint or
+   a connection has to be cleaned up with it: iroh_cleanup() finds it here. */
+static RPIROH *iroh_child_list = NULL;
+static pthread_mutex_t iroh_child_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* iroh runs on runtime threads started when the module loads; fork() does not
    copy them, so in a forked child any call into iroh would hang or abort */
@@ -816,6 +826,43 @@ static void iroh_open_list_unlink(RPIROH *ictx)
     ictx->on_open_list = 0;
 }
 
+static void iroh_child_list_add(RPIROH *ictx)
+{
+    pthread_mutex_lock(&iroh_child_lock);
+    ictx->child_prev = NULL;
+    ictx->child_next = iroh_child_list;
+    if (iroh_child_list) iroh_child_list->child_prev = ictx;
+    iroh_child_list = ictx;
+    ictx->on_child_list = 1;
+    pthread_mutex_unlock(&iroh_child_lock);
+}
+
+static void iroh_child_list_remove(RPIROH *ictx)
+{
+    pthread_mutex_lock(&iroh_child_lock);
+    if (ictx->on_child_list) {
+        if (ictx->child_prev) ictx->child_prev->child_next = ictx->child_next;
+        else iroh_child_list = ictx->child_next;
+        if (ictx->child_next) ictx->child_next->child_prev = ictx->child_prev;
+        ictx->child_next = ictx->child_prev = NULL;
+        ictx->on_child_list = 0;
+    }
+    pthread_mutex_unlock(&iroh_child_lock);
+}
+
+/* an open connection of this endpoint, or an open stream of this connection */
+static RPIROH *iroh_child_find(RPIROH *parent)
+{
+    RPIROH *c;
+
+    pthread_mutex_lock(&iroh_child_lock);
+    for (c = iroh_child_list; c; c = c->child_next)
+        if (c->parent == parent && c->ctx == parent->ctx && !(c->flags & RPIROH_FLAG_CLOSED))
+            break;
+    pthread_mutex_unlock(&iroh_child_lock);
+    return c;
+}
+
 static void iroh_open_list_remove(RPIROH *ictx)
 {
     pthread_mutex_lock(&iroh_open_lock);
@@ -1117,6 +1164,19 @@ static void iroh_cleanup(duk_context *ctx, RPIROH *ictx, int docb)
 
     iroh_open_list_remove(ictx);
     iroh_cancel_pending(ictx);
+    iroh_child_list_remove(ictx);
+
+    /* Close what was opened on this object first.  Nothing else would: a
+       connection with no operation pending never hears that its endpoint has
+       gone, and it kept the endpoint's sockets and memory for the life of the
+       process (two UDP sockets and about a megabyte for every endpoint
+       created and closed). */
+    if (ictx->obj_type == IROH_OBJ_ENDPOINT || ictx->obj_type == IROH_OBJ_CONNECTION) {
+        RPIROH *child;
+
+        while ((child = iroh_child_find(ictx)))
+            iroh_cleanup(ctx, child, docb);
+    }
     if (ictx->pending_ops) free(ictx->pending_ops);
     ictx->pending_ops = NULL;
     ictx->pending_alloc = 0;
@@ -1211,6 +1271,7 @@ static void push_new_connection(duk_context *ctx, RPIROH *parent, IrohConnection
     ictx->conn = conn;
     ictx->parent = parent;
     ictx->thiskey = iroh_this_id++;
+    iroh_child_list_add(ictx);
 
     duk_push_pointer(ctx, ictx);
     duk_put_prop_string(ctx, obj_idx, DUK_HIDDEN_SYMBOL("ictx"));
@@ -1279,6 +1340,7 @@ static void push_new_stream(duk_context *ctx, RPIROH *parent, IrohSendStream *se
     ictx->recv = recv;
     ictx->parent = parent;
     ictx->thiskey = iroh_this_id++;
+    iroh_child_list_add(ictx);
 
     duk_push_pointer(ctx, ictx);
     duk_put_prop_string(ctx, obj_idx, DUK_HIDDEN_SYMBOL("ictx"));
@@ -2834,7 +2896,7 @@ static duk_ret_t duk_rp_iroh_conn_close(duk_context *ctx)
     GET_ICTX(ctx, ictx, "connection.close: not initialized");
 
     if (duk_is_number(ctx, 0)) code = (uint32_t)duk_get_uint(ctx, 0);
-    if (duk_is_string(ctx, 1)) reason = duk_get_string(ctx, 1);
+    if (duk_is_string(ctx, 1)) reason = duk_rp_utf8_string(ctx, 1);
 
     if (ictx->conn && !(ictx->flags & RPIROH_FLAG_CLOSED))
         iroh_connection_close(ictx->conn, code, reason);
@@ -2853,7 +2915,7 @@ static duk_ret_t duk_rp_iroh_conn_send_datagram(duk_context *ctx)
     if (!ictx->conn) RP_THROW(ctx, "connection.sendDatagram: not connected");
 
     if (duk_is_string(ctx, 0)) {
-        data = (const uint8_t *)duk_get_lstring(ctx, 0, &len);
+        data = (const uint8_t *)duk_rp_utf8_lstring(ctx, 0, &len);
     } else if (duk_is_buffer_data(ctx, 0)) {
         data = (const uint8_t *)duk_get_buffer_data(ctx, 0, &len);
     } else {
@@ -2885,7 +2947,7 @@ static duk_ret_t duk_rp_iroh_stream_write(duk_context *ctx)
         RP_THROW(ctx, "stream.write: stream already finished");
 
     if (duk_is_string(ctx, 0)) {
-        data = (const uint8_t *)duk_get_lstring(ctx, 0, &len);
+        data = (const uint8_t *)duk_rp_utf8_lstring(ctx, 0, &len);
     } else if (duk_is_buffer_data(ctx, 0)) {
         data = (const uint8_t *)duk_get_buffer_data(ctx, 0, &len);
     } else {
@@ -3194,7 +3256,7 @@ static duk_ret_t duk_rp_iroh_gossip_subscribe(duk_context *ctx)
 
     /* arg 0: topic name (string) */
     {
-        const char *name = REQUIRE_STRING(ctx, 0,
+        const char *name = REQUIRE_UTF8(ctx, 0,
             "gossip.subscribe: first arg must be a string (topic name)");
         topic_id = iroh_topic_id_from_name(name);
         if (!topic_id) RP_THROW(ctx, "gossip.subscribe: invalid topic name");
@@ -3277,7 +3339,7 @@ static duk_ret_t duk_rp_iroh_topic_broadcast(duk_context *ctx)
     if (!ictx->topic_handle) RP_THROW(ctx, "topic.broadcast: topic not ready");
 
     if (duk_is_string(ctx, 0)) {
-        data = (const uint8_t *)duk_get_lstring(ctx, 0, &len);
+        data = (const uint8_t *)duk_rp_utf8_lstring(ctx, 0, &len);
     } else if (duk_is_buffer_data(ctx, 0)) {
         data = (const uint8_t *)duk_get_buffer_data(ctx, 0, &len);
     } else {
@@ -3324,7 +3386,7 @@ static duk_ret_t duk_rp_iroh_blobs(duk_context *ctx)
     /* Check options */
     if (duk_is_object(ctx, 1)) {
         if (duk_get_prop_string(ctx, 1, "path")) {
-            path = duk_get_string(ctx, -1);
+            path = duk_rp_utf8_string(ctx, -1);
         }
         duk_pop(ctx);
     }
@@ -3379,7 +3441,7 @@ static duk_ret_t duk_rp_iroh_blobs_add_bytes(duk_context *ctx)
     if (!ictx->blob_store) RP_THROW(ctx, "blobs.addBytes: blobs not ready");
 
     if (duk_is_string(ctx, 0)) {
-        data = (const uint8_t *)duk_get_lstring(ctx, 0, &len);
+        data = (const uint8_t *)duk_rp_utf8_lstring(ctx, 0, &len);
     } else if (duk_is_buffer_data(ctx, 0)) {
         data = (const uint8_t *)duk_get_buffer_data(ctx, 0, &len);
     } else {
@@ -3409,7 +3471,7 @@ static duk_ret_t duk_rp_iroh_blobs_add_file(duk_context *ctx)
     GET_ICTX(ctx, ictx, "blobs.addFile: not initialized");
     if (!ictx->blob_store) RP_THROW(ctx, "blobs.addFile: blobs not ready");
 
-    path = REQUIRE_STRING(ctx, 0, "blobs.addFile: first arg must be a string (path)");
+    path = REQUIRE_UTF8(ctx, 0, "blobs.addFile: first arg must be a string (path)");
 
     if (duk_is_function(ctx, 1)) {
         uint32_t cb_id = iroh_store_cb(ctx, ictx, 1);
@@ -3549,7 +3611,7 @@ static duk_ret_t duk_rp_iroh_docs(duk_context *ctx)
 
     if (duk_is_object(ctx, 1)) {
         if (duk_get_prop_string(ctx, 1, "path"))
-            path = duk_get_string(ctx, -1);
+            path = duk_rp_utf8_string(ctx, -1);
         duk_pop(ctx);
     }
 
@@ -3668,12 +3730,12 @@ static duk_ret_t duk_rp_iroh_docs_set(duk_context *ctx)
 
         duk_enum(ctx, 2, DUK_ENUM_OWN_PROPERTIES_ONLY);
         while (duk_next(ctx, -1, 1 /* get value */)) {
-            const char *k = duk_get_string(ctx, -2);
+            const char *k = duk_rp_utf8_string(ctx, -2);
             const uint8_t *v;
             duk_size_t vlen;
 
             if (duk_is_string(ctx, -1)) {
-                v = (const uint8_t *)duk_get_lstring(ctx, -1, &vlen);
+                v = (const uint8_t *)duk_rp_utf8_lstring(ctx, -1, &vlen);
             } else if (duk_is_buffer_data(ctx, -1)) {
                 v = (const uint8_t *)duk_get_buffer_data(ctx, -1, &vlen);
             } else {
@@ -3723,12 +3785,12 @@ static duk_ret_t duk_rp_iroh_docs_set(duk_context *ctx)
         iroh_start_async(ictx, h, IROH_OP_DOCS_SET, aux);
     } else if (duk_is_string(ctx, 2)) {
         /* Single form: docs.set(nsId, authorId, key, value, callback) */
-        const char *key = duk_get_string(ctx, 2);
+        const char *key = duk_rp_utf8_string(ctx, 2);
         const uint8_t *value;
         duk_size_t vlen;
 
         if (duk_is_string(ctx, 3)) {
-            value = (const uint8_t *)duk_get_lstring(ctx, 3, &vlen);
+            value = (const uint8_t *)duk_rp_utf8_lstring(ctx, 3, &vlen);
         } else if (duk_is_buffer_data(ctx, 3)) {
             value = (const uint8_t *)duk_get_buffer_data(ctx, 3, &vlen);
         } else {
@@ -3770,7 +3832,7 @@ static duk_ret_t duk_rp_iroh_docs_get(duk_context *ctx)
 
     ns_str = REQUIRE_STRING(ctx, 0, "docs.get: arg 1 must be namespace ID string");
     author_str = REQUIRE_STRING(ctx, 1, "docs.get: arg 2 must be author ID string");
-    key = REQUIRE_STRING(ctx, 2, "docs.get: arg 3 must be key string");
+    key = REQUIRE_UTF8(ctx, 2, "docs.get: arg 3 must be key string");
 
     ns = iroh_namespace_id_from_string(ns_str);
     if (!ns) RP_THROW(ctx, "docs.get: invalid namespace ID");
@@ -3803,7 +3865,7 @@ static duk_ret_t duk_rp_iroh_docs_get_latest(duk_context *ctx)
     if (!ictx->docs) RP_THROW(ctx, "docs.getAttr: docs not ready");
 
     ns_str = REQUIRE_STRING(ctx, 0, "docs.getAttr: arg 1 must be namespace ID string");
-    key = REQUIRE_STRING(ctx, 1, "docs.getAttr: arg 2 must be key string");
+    key = REQUIRE_UTF8(ctx, 1, "docs.getAttr: arg 2 must be key string");
 
     ns = iroh_namespace_id_from_string(ns_str);
     if (!ns) RP_THROW(ctx, "docs.getAttr: invalid namespace ID");
@@ -3864,7 +3926,7 @@ static duk_ret_t duk_rp_iroh_docs_delete(duk_context *ctx)
 
     ns_str = REQUIRE_STRING(ctx, 0, "docs.delete: arg 1 must be namespace ID string");
     author_str = REQUIRE_STRING(ctx, 1, "docs.delete: arg 2 must be author ID string");
-    key = REQUIRE_STRING(ctx, 2, "docs.delete: arg 3 must be key string");
+    key = REQUIRE_UTF8(ctx, 2, "docs.delete: arg 3 must be key string");
 
     ns = iroh_namespace_id_from_string(ns_str);
     if (!ns) RP_THROW(ctx, "docs.delete: invalid namespace ID");

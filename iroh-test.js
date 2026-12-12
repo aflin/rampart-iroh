@@ -356,6 +356,79 @@ function runDestroyTest(callback) {
 }
 
 /* ================================================================
+   Test: closing an endpoint closes what was opened on it
+
+   A connection (and each of its streams) holds iroh resources and is kept
+   from garbage collection until it is closed.  Closing only the endpoint
+   used to leave them: a connection with nothing pending never heard that
+   its endpoint had gone, and it kept the endpoint's sockets open for the
+   life of the process -- two UDP sockets and about a megabyte for every
+   endpoint a program created and closed.
+   ================================================================ */
+
+var CC_ALPN = "iroh-test-cascade/1";
+
+function runCascadeTest(callback) {
+    var done = false;
+
+    var server = new iroh.Endpoint({alpn: CC_ALPN});
+    server.on("online", function() {
+        var serverAddr = this.address;
+
+        server.on("connection", function(conn) {
+            conn.on("stream", function(stream) {
+                stream.on("error", function() {});
+                stream.on("data", function(buf) { stream.write(buf); });
+            });
+        });
+
+        var client = new iroh.Endpoint();
+        client.on("online", function() {
+            this.connect(serverAddr, CC_ALPN, function(conn) {
+                var connClosed = 0, streamClosed = 0, closing = false;
+                conn.on("error", function() {});
+                conn.on("close", function() { connClosed++; });
+                conn.openBi(function(stream) {
+                    stream.on("error", function() {});
+                    stream.on("close", function() { streamClosed++; });
+                    stream.on("data", function() {
+                        if (closing) return;
+                        closing = true;
+                        /* the echo is back; close only the endpoint */
+                        client.close();
+                        /* The close is asynchronous: it has taken from 0.9 to 1.5 s
+                           on Windows.  Wait for it, up to 10 s, not a fixed time. */
+                        var waited = 0;
+                        var iv = setInterval(function() {
+                            waited += 100;
+                            if (!(conn.closed === true && stream.closed === true) && waited < 10000)
+                                return;
+                            clearInterval(iv);
+                            done = true;
+                            testFeature("cascade - endpoint.close() closes its connection",
+                                conn.closed === true && connClosed === 1);
+                            testFeature("cascade - and the connection's stream",
+                                stream.closed === true && streamClosed === 1);
+                            testFeature("cascade - the closed connection opens no stream", function() {
+                                try { conn.openBi(function() {}); } catch (e) { return true; }
+                                return false;
+                            });
+                            server.close();
+                            setTimeout(callback, 1000);
+                        }, 100);
+                    });
+                    stream.write("ping");
+                });
+            });
+        });
+    });
+
+    setTimeout(function() {
+        if (!done) testFeature("cascade test (timeout)", false);
+    }, 30000);
+}
+
+/* ================================================================
    Test 4: Gossip (two nodes exchange messages)
    ================================================================ */
 
@@ -734,6 +807,7 @@ runCloseTest(function() {
     runEchoTest(function() {
     runMultiWriteTest(function() {
     runDestroyTest(function() {
+    runCascadeTest(function() {
         runGossipTest(function() {
             runBlobsTest(function() {
                 runDocsTest(function() {
@@ -743,6 +817,7 @@ runCloseTest(function() {
                 });
             });
         });
+    });
     });
     });
     });
