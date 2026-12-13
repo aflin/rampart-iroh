@@ -114,7 +114,7 @@ set_target_properties(rampart-iroh PROPERTIES PREFIX "" SUFFIX ".so"
   LINK_DEPENDS "${IROH_STATICLIB};${IROH_LINK_RSP}")
 target_compile_definitions(rampart-iroh PRIVATE _WIN32_WINNT=0x0A00)
 target_compile_options(rampart-iroh PRIVATE -std=c99 -Wall -O2
-  "SHELL:-include ${RP_COMPAT_INC}/rp_compat.h")
+  "SHELL:-include \"${RP_COMPAT_INC}/rp_compat.h\"")
 # rampart's libevent before include/ (whose event2/ is a POSIX copy)
 target_include_directories(rampart-iroh BEFORE PRIVATE
   ${RP_INCLUDE_DIR} ${RP_COMPAT_INC} ${EV_CFG_INC} ${EV_INC})
@@ -122,7 +122,10 @@ target_include_directories(rampart-iroh PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_options(rampart-iroh PRIVATE
   # the entry point rampart looks up; nothing else need be exported
   "${CMAKE_SOURCE_DIR}/cmake/windows/module.def"
-  "-Wl,--gc-sections")
+  "-Wl,--gc-sections"
+  # the toolchain runtime (libunwind) is linked in, not shipped as a DLL;
+  # pthread functions come from rampart.exe through RP_IMPLIB
+  -static)
 target_link_libraries(rampart-iroh PRIVATE
   ${IROH_STATICLIB} ${RP_IMPLIB} pthread)
 # the -L dirs and -l system libraries cargo reported (lld does not need them
@@ -132,6 +135,10 @@ target_link_options(rampart-iroh PRIVATE "@${IROH_LINK_RSP}")
 # ---- install: rampart's modules directory, as `make install` --------------
 set(_rp_prefix "${RP_PATH}")
 install(TARGETS rampart-iroh LIBRARY DESTINATION "${_rp_prefix}/modules")
+# debug sections only, as rampart's own install does for its modules
+if(CMAKE_STRIP)
+  install(CODE "execute_process(COMMAND \"${CMAKE_STRIP}\" --strip-debug \"${_rp_prefix}/modules/rampart-iroh.so\")")
+endif()
 install(CODE "
   if(IS_DIRECTORY \"${_rp_prefix}/test\")
     file(INSTALL \"${CMAKE_SOURCE_DIR}/iroh-test.js\" DESTINATION \"${_rp_prefix}/test\")
