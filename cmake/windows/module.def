@@ -1,4 +1,6 @@
-; Exports of rampart-iroh.so on Windows: only the entry point rampart looks
-; up.  (The Rust staticlib's #[no_mangle] functions are internal to the module.)
+; Exports of rampart-iroh.so on Windows: only what rampart looks up when it
+; loads the module (the entry point and the RP_MODULE_VERSION string).  (The
+; Rust staticlib's #[no_mangle] functions are internal to the module.)
 EXPORTS
     duk_open_module
+    rp_module_version
