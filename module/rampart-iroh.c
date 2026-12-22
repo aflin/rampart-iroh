@@ -22,6 +22,9 @@
 #include <time.h>
 #include <unistd.h>
 #include "rampart.h"
+
+/* this module's version; bump it when the module changes (see rampart.h) */
+RP_MODULE_VERSION("0.8.0");
 #include "event2/event.h"
 #include "iroh_libevent.h"
 
